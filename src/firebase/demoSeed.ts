@@ -1,7 +1,12 @@
 import { collection, deleteDoc, doc, getDoc, getDocs, limit, query, where, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './config';
 import { sealAnswerKeysApi } from '../services/api';
-import { roundTimestampToTenMinutes, slugifyClusterId } from '../utils/analytics';
+import {
+  computeDoubtDeadline,
+  DEFAULT_DOUBT_DURATION_HOURS,
+  roundTimestampToTenMinutes,
+  slugifyClusterId,
+} from '../utils/analytics';
 import { sha256Hex } from '../utils/tokens';
 import type { AnswerKeyEntry, ConfidenceRating, PublicQuestion } from '../types/classpulse';
 
@@ -545,7 +550,7 @@ export async function ensureDemoDataExists(teacherToken: string): Promise<boolea
 }
 
 export async function deleteDemoData(): Promise<void> {
-  const collectionsToClean = ['responses', 'doubts', 'votes', 'reports'];
+  const collectionsToClean = ['responses', 'doubts', 'doubtClusters', 'votes', 'reports'];
   for (const colName of collectionsToClean) {
     try {
       const q = query(collection(db, colName), where('isDemo', '==', true), limit(400));
@@ -589,6 +594,8 @@ export async function seedDemoData(teacherToken: string): Promise<void> {
     status: 'completed',
     createdAt: class1Created,
     updatedAt: class1Created,
+    doubtDurationHours: DEFAULT_DOUBT_DURATION_HOURS,
+    doubtDeadline: computeDoubtDeadline(DEFAULT_DOUBT_DURATION_HOURS, nowMs),
     questionSet: DEMO_QUESTIONS_CLASS_1,
     encryptedAnswerKey: key1,
     questionCount: 5,
@@ -604,6 +611,8 @@ export async function seedDemoData(teacherToken: string): Promise<void> {
     status: 'active',
     createdAt: class2Created,
     updatedAt: class2Created,
+    doubtDurationHours: DEFAULT_DOUBT_DURATION_HOURS,
+    doubtDeadline: computeDoubtDeadline(DEFAULT_DOUBT_DURATION_HOURS, nowMs),
     questionSet: DEMO_QUESTIONS_CLASS_2,
     encryptedAnswerKey: key2,
     questionCount: 5,
@@ -680,6 +689,7 @@ export async function seedDemoData(teacherToken: string): Promise<void> {
       redactedSomething: d.redactedSomething,
       unsure: d.unsure,
       topicTag: d.topicTag,
+      concept: d.topicTag,
       clusterId: slugifyClusterId(d.topicTag),
       upvoteCount: d.upvoteCount,
       createdAt: roundTimestampToTenMinutes(nowMs - (100 - i * 2) * 60 * 1000),

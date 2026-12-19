@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   buildRecoveryComparison,
   calculateSessionStats,
+  computeDoubtDeadline,
+  formatDoubtCountdown,
   getSafeDoubtsForReport,
   groupDoubtsWithPrivacy,
+  isDoubtPortalOpen,
   roundTimestampToTenMinutes,
   slugifyClusterId,
 } from './analytics';
@@ -53,6 +56,7 @@ function makeDoubt(id: string, topicTag: string, clusterId: string, redacted = f
     redactedSomething: redacted,
     unsure: false,
     topicTag,
+    concept: topicTag,
     clusterId,
     upvoteCount: upvotes,
     createdAt: '2026-01-01T10:00:00.000Z',
@@ -63,6 +67,33 @@ function makeDoubt(id: string, topicTag: string, clusterId: string, redacted = f
 test('roundTimestampToTenMinutes floors timestamp to 10-minute boundary', () => {
   const result = roundTimestampToTenMinutes('2026-05-10T14:37:45.123Z');
   assert.equal(result, '2026-05-10T14:30:00.000Z');
+});
+
+test('doubt deadline countdown formats open, under-hour, and closed states accurately', () => {
+  const base = Date.parse('2026-05-10T10:00:00.000Z');
+  const deadline = computeDoubtDeadline(24, base);
+  assert.equal(isDoubtPortalOpen(deadline, base + 1000), true);
+  assert.equal(isDoubtPortalOpen(deadline, base + 25 * 60 * 60 * 1000), false);
+
+  const openMsg = formatDoubtCountdown(deadline, base + (5 * 60 + 28) * 60 * 1000);
+  assert.equal(openMsg, 'Doubt submission closes in 18 hours 32 minutes.');
+
+  const closedMsg = formatDoubtCountdown(deadline, base + 24 * 60 * 60 * 1000);
+  assert.ok(closedMsg.includes('closed'));
+});
+
+test('calculateSessionStats supports dynamic question counts (e.g. 3 questions)', () => {
+  const threeQs = sampleQuestions.slice(0, 3);
+  const threeRes: QuizResponseDoc[] = [
+    { ...sampleResponses[0], answers: [0, 1, 2], correctFlags: [true, true, false], score: 2, confidenceRatings: ['very_confident', 'very_confident', 'not_confident'] },
+    { ...sampleResponses[1], answers: [0, 0, 2], correctFlags: [true, false, false], score: 1, confidenceRatings: ['very_confident', 'not_confident', 'not_confident'] },
+  ];
+  const stats = calculateSessionStats(threeQs, threeRes, []);
+  assert.equal(stats.questionCount, 3);
+  assert.equal(stats.scoreDistribution.length, 4); // 0..3
+  assert.equal(stats.averageScore, 1.5);
+  assert.equal(stats.averageScorePercent, 50);
+  assert.equal(stats.hardestQuestion?.label, 'Q3');
 });
 
 test('slugifyClusterId sanitizes spaces and symbols', () => {

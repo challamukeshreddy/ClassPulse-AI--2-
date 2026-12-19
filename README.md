@@ -25,19 +25,21 @@ ClassPulse AI is a real-time classroom feedback and **Learning Recovery Loop** w
 
 ## Firestore Collections
 
-- `sessions`: Subject, topic, status (`draft` / `active` / `completed`), public questions (without answer keys), AES-256-GCM `encryptedAnswerKey`, `parentSessionId`, `isDemo`
+- `sessions`: Subject, topic, status (`draft` / `active` / `completed`), configurable `questionCount` (`1–10`), `doubtDurationHours` (default `24h`), `doubtDeadline`, public questions (without answer keys), AES-256-GCM `encryptedAnswerKey`, `parentSessionId`, `isDemo`
 - `responses`: Immutable anonymous quiz responses keyed by `${sessionId}_${anonymousSessionTokenHash}` (10-minute rounded timestamps, no PII)
-- `doubts`: Privacy-cleaned student doubts only (raw text is never saved), language, English translation, `redactedSomething`, `unsure`, `clusterId`, `upvoteCount`
+- `doubts`: Privacy-cleaned student doubts only (raw text is never saved), language, English translation, `concept`, `redactedSomething`, `unsure`, `clusterId`, `upvoteCount`
+- `doubtClusters`: Semantic Gemini-grouped doubt clusters per session with `< 3` doubt submissions suppressed server-side
 - `votes`: Immutable upvote deduplication records keyed by `${sessionId}_${doubtId}_${voteTokenHash}`
-- `reports`: Saved structured AI teacher reports and stats snapshots
+- `reports`: Saved structured 5-minute AI teacher reports and stats snapshots
 - `comparisons`: Saved Learning Recovery Loop comparison verdicts
 
 ## Server-Side Gemini Integration Points
 
-1. `POST /api/ai/generate-quiz` → `generateQuiz(subject, topic, learningMaterial, isFollowUp, previousConcepts)`
-2. `POST /api/ai/clean-doubt` → `cleanDoubt(rawDoubt, topic)` (English, Telugu, and mixed Telugu-English cleanup + redaction + translation)
-3. `POST /api/ai/analyze-session` → `analyzeSession(stats, doubts, topic, subject)` (structured teacher report with 2-minute brief)
-4. `POST /api/ai/compare-sessions` → `compareSessionResults(topic, parentStats, followUpStats)` (Learning Recovery Loop verdict)
+1. `POST /api/ai/generate-quiz` → `generateQuiz(subject, topic, questionCount, learningMaterial, isFollowUp, previousConcepts)`
+2. `POST /api/ai/clean-doubt` → `cleanDoubt(rawDoubt, topic)` (English, Telugu, and mixed Telugu-English cleanup + redaction + translation + concept tag)
+3. `POST /api/ai/group-doubts` → `groupDoubts(cleanedDoubts, topic)` (semantic clustering ranked highest to lowest with server-side `< 3` Privacy Guard suppression)
+4. `POST /api/ai/analyze-session` → `analyzeSession(stats, doubts, groupedDoubts, topic, subject)` (5-minute teacher report with 2-minute brief, overall understanding, weak concepts, confusing topics, and revision plan)
+5. `POST /api/ai/compare-sessions` → `compareSessionResults(topic, parentStats, followUpStats)` (Learning Recovery Loop verdict)
 
 ## Environment Variables
 
@@ -54,8 +56,9 @@ Configure via **Settings → Secrets** (or `.env` locally; never commit secrets)
 2. The dashboard seeds a clearly labeled **`DEMO DATA`** session (`Data Structures — Recursion`) with 25 simulated Class 1 responses, 20 linked Class 2 follow-up responses, and 30 realistic mixed English/Telugu doubts (including redacted items and suppressed small clusters under 3 doubts).
 3. Inspect live Recharts analytics, **Privacy Guard**, and click **AI Report → Generate AI Report**.
 4. Open **Recovery Loop** to compare Class 1 vs Follow-up Class 2 and generate a Gemini verdict.
-5. Click **Start New Session** to create a fresh live quiz, review and approve the 5 generated MCQs, project the QR code, and join from a phone at `/s/:sessionId`.
-6. Use **Sessions → Reset Demo Data** at any time to restore the clean demo dataset.
+5. Click **Create New Session** to configure question count (3, 5, 7, or 10) and doubt portal duration (default 24 hours), edit or approve the generated MCQs, project the QR code, and join from a phone at `/s/:sessionId` (optional temporary nickname stays strictly on-device in memory and is never persisted).
+6. Use **Group Doubts with Gemini** on the Live Dashboard to cluster similar doubts semantically (with `< 3` submissions suppressed), then generate the updated 5-minute AI report.
+7. Use **Sessions → Reset Demo Data** at any time to restore the clean demo dataset.
 
 ## Known Limitations
 

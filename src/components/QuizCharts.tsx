@@ -34,7 +34,7 @@ export function QuizCharts({ stats }: QuizChartsProps) {
               Score distribution
             </h3>
             <p className="text-xs text-slate-500">
-              Students per total score out of 5 · calculated locally
+              Responses per total score out of {stats.questionCount} · calculated locally
             </p>
           </div>
           <span className="font-mono tabular-nums text-xs text-slate-500">
@@ -161,16 +161,16 @@ export function QuizCharts({ stats }: QuizChartsProps) {
         <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
           <div>
             <h3 className="font-display text-base font-bold text-slate-900">
-              Doubt categories (3+ doubts shown)
+              Doubt categories (3+ doubt submissions shown)
             </h3>
             <p className="text-xs text-slate-500">
               {stats.suppressedClustersCount > 0
-                ? `${stats.suppressedClustersCount} small cluster${stats.suppressedClustersCount === 1 ? '' : 's'} (${stats.suppressedDoubtsCount} doubts) hidden by Privacy Guard`
-                : 'All clusters shown meet the 3-doubt privacy threshold'}
+                ? `${stats.suppressedClustersCount} small cluster${stats.suppressedClustersCount === 1 ? '' : 's'} (${stats.suppressedDoubtsCount} doubt submissions) hidden by Privacy Guard`
+                : 'All clusters shown meet the 3-submission privacy threshold'}
             </p>
           </div>
           <span className="font-mono tabular-nums text-xs text-slate-500">
-            {stats.totalDoubts} total doubts
+            {stats.totalDoubts} doubt submissions
           </span>
         </div>
 

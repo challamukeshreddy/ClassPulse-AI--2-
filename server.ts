@@ -27,6 +27,7 @@ import {
   cleanDoubt,
   compareSessionResults,
   generateQuiz,
+  groupDoubts,
 } from './server/gemini.ts';
 import {
   analyzeSessionRequestSchema,
@@ -35,6 +36,7 @@ import {
   compareSessionsRequestSchema,
   generateQuizRequestSchema,
   gradeQuizRequestSchema,
+  groupDoubtsRequestSchema,
   revealKeysRequestSchema,
   sealKeysRequestSchema,
 } from './server/validation.ts';
@@ -135,17 +137,19 @@ async function startServer() {
     }
   });
 
-  // Authoritative grading of all 5 answers before saving to Firestore
+  // Authoritative grading of all quiz answers before saving to Firestore
   app.post('/api/quiz/grade', (req, res) => {
     const parsed = gradeQuizRequestSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Please answer all 5 questions before submitting.' });
+      res.status(400).json({ error: 'Please answer every question before submitting.' });
       return;
     }
     try {
       const keys = decryptAnswerKey(parsed.data.encryptedAnswerKey);
-      if (keys.length !== 5) {
-        res.status(400).json({ error: 'Session quiz does not contain 5 questions.' });
+      if (parsed.data.answers.length !== keys.length) {
+        res.status(400).json({
+          error: `Please answer all ${keys.length} questions before submitting.`,
+        });
         return;
       }
       const correctFlags = parsed.data.answers.map((ans, idx) => ans === keys[idx].correctAnswerIndex);
@@ -214,7 +218,36 @@ async function startServer() {
     }
   });
 
-  // --- Gemini Call 3: Analyze calculated stats & privacy-filtered doubts ---
+  // --- Gemini Call 3: Semantic doubt grouping with server-side Privacy Guard (< 3 suppressed) ---
+  app.post('/api/ai/group-doubts', requireTeacherAuth, async (req, res) => {
+    const parsed = groupDoubtsRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid doubt grouping payload.' });
+      return;
+    }
+    try {
+      const grouped = await groupDoubts(parsed.data);
+      const visibleClusters = grouped.clusters
+        .filter((c) => c.doubtCount >= 3)
+        .sort((a, b) => b.doubtCount - a.doubtCount);
+      const suppressed = grouped.clusters.filter((c) => c.doubtCount < 3);
+      const suppressedDoubtCount = suppressed.reduce((sum, c) => sum + c.doubtCount, 0);
+
+      res.json({
+        clusters: visibleClusters,
+        suppressedClusterCount: suppressed.length,
+        suppressedDoubtCount,
+        totalDoubtsAnalyzed: parsed.data.doubts.length,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Semantic doubt grouping failed. Please retry.',
+      });
+    }
+  });
+
+  // --- Gemini Call 4: Analyze calculated stats & privacy-filtered doubts ---
   app.post('/api/ai/analyze-session', requireTeacherAuth, async (req, res) => {
     const parsed = analyzeSessionRequestSchema.safeParse(req.body);
     if (!parsed.success) {

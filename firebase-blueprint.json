@@ -11,8 +11,10 @@
         "status": { "type": "string", "enum": ["draft", "active", "completed"] },
         "createdAt": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "maxLength": 40 },
+        "doubtDeadline": { "type": "string", "maxLength": 40 },
+        "doubtDurationHours": { "type": "integer" },
         "questionSet": { "type": "array" },
-        "encryptedAnswerKey": { "type": "string", "maxLength": 16000 },
+        "encryptedAnswerKey": { "type": "string", "maxLength": 24000 },
         "questionCount": { "type": "integer" },
         "parentSessionId": { "type": "string", "maxLength": 128 },
         "isDemo": { "type": "boolean" }
@@ -47,6 +49,7 @@
         "redactedSomething": { "type": "boolean" },
         "unsure": { "type": "boolean" },
         "topicTag": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "concept": { "type": "string", "maxLength": 80 },
         "clusterId": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-z0-9\\-]+$" },
         "upvoteCount": { "type": "integer" },
         "createdAt": { "type": "string", "maxLength": 40 },
@@ -94,6 +97,21 @@
         "generatedAt": { "type": "string", "maxLength": 40 }
       },
       "required": ["parentSessionId", "followUpSessionId", "verdict", "parentResponseCount", "followUpResponseCount", "generatedAt"]
+    },
+    "DoubtClustersDoc": {
+      "title": "DoubtClustersDoc",
+      "description": "Semantic Gemini-grouped doubt clusters for a session, with < 3 doubt clusters suppressed server-side.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "clusters": { "type": "array" },
+        "suppressedClusterCount": { "type": "integer" },
+        "suppressedDoubtCount": { "type": "integer" },
+        "totalDoubtsAnalyzed": { "type": "integer" },
+        "generatedAt": { "type": "string", "maxLength": 40 },
+        "isDemo": { "type": "boolean" }
+      },
+      "required": ["sessionId", "clusters", "suppressedClusterCount", "suppressedDoubtCount", "totalDoubtsAnalyzed", "generatedAt", "isDemo"]
     }
   },
   "firestore": {
@@ -108,6 +126,10 @@
     "/doubts/{doubtId}": {
       "schema": { "$ref": "#/entities/Doubt" },
       "description": "Privacy-cleaned student doubts (raw text never persisted)."
+    },
+    "/doubtClusters/{clusterDocId}": {
+      "schema": { "$ref": "#/entities/DoubtClustersDoc" },
+      "description": "Semantic Gemini-grouped doubt clusters (Privacy Guard >= 3 doubts per cluster)."
     },
     "/votes/{voteId}": {
       "schema": { "$ref": "#/entities/Vote" },

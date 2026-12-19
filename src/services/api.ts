@@ -8,6 +8,7 @@ import type {
   AnswerKeyEntry,
   CleanedDoubtResult,
   PublicQuestion,
+  SemanticDoubtCluster,
 } from '../types/classpulse';
 
 async function parseJsonOrThrow<T>(response: Response): Promise<T> {
@@ -77,6 +78,7 @@ export async function generateQuizApi(
   params: {
     subject: string;
     topic: string;
+    questionCount?: number;
     learningMaterial?: string;
     isFollowUp?: boolean;
     previousConcepts?: string[];
@@ -139,12 +141,38 @@ export async function cleanDoubtApi(params: {
   return parseJsonOrThrow(res);
 }
 
+export async function groupDoubtsApi(
+  teacherToken: string,
+  params: {
+    topic: string;
+    doubts: {
+      englishVersion: string;
+      language?: string;
+      concept?: string;
+    }[];
+  }
+): Promise<{
+  clusters: SemanticDoubtCluster[];
+  suppressedClusterCount: number;
+  suppressedDoubtCount: number;
+  totalDoubtsAnalyzed: number;
+  generatedAt: string;
+}> {
+  const res = await fetch('/api/ai/group-doubts', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
+
 export async function analyzeSessionApi(
   teacherToken: string,
   params: {
     topic: string;
     subject?: string;
     stats: {
+      questionCount?: number;
       participantCount: number;
       averageScore: number;
       averageScorePercent: number;
@@ -168,6 +196,7 @@ export async function analyzeSessionApi(
       topicTag: string;
       upvoteCount: number;
     }[];
+    groupedDoubts?: SemanticDoubtCluster[];
   }
 ): Promise<{ report: AiTeacherReport; generatedAt: string }> {
   const res = await fetch('/api/ai/analyze-session', {

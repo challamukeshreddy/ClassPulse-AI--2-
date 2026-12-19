@@ -60,7 +60,7 @@ export function LandingPage() {
               Know what your class actually understood, right away.
             </h1>
             <p className="text-base text-slate-600 leading-relaxed max-w-lg mb-8">
-              Launch a live 5-question check, let students ask doubts anonymously in English, Telugu, or mixed language, and turn real-time quiz gaps into a focused follow-up revision plan.
+              Launch a live diagnostic check, let students ask doubts anonymously in English, Telugu, or mixed language, and turn real-time quiz gaps into a focused follow-up revision plan.
             </p>
 
             <div className="flex flex-wrap items-center gap-3 mb-8">
@@ -133,7 +133,7 @@ export function LandingPage() {
               01. Instant QR join
             </h2>
             <p className="text-sm text-slate-600 leading-relaxed">
-              Students scan the projected QR code on any phone. Zero accounts, zero emails, and five diagnostic MCQs with instant explanations.
+              Students scan the projected QR code on any phone. Zero accounts, zero emails, and diagnostic MCQs with instant explanations.
             </p>
           </article>
 
@@ -164,7 +164,7 @@ export function LandingPage() {
       </main>
 
       <footer className="w-full max-w-6xl mx-auto px-6 py-8 border-t border-slate-200/80 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4">
-        <span>Numbers calculated by ClassPulse AI. Learning insights powered by Google Gemini.</span>
+        <span>Class statistics calculated by ClassPulse AI. Learning insights powered by Google Gemini.</span>
         <span>Demo teacher passcode: demo123</span>
       </footer>
     </div>

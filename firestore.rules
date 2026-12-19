@@ -44,6 +44,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'subject', 'topic', 'learningMaterial', 'status', 'createdAt', 'updatedAt',
+          'doubtDeadline', 'doubtDurationHours',
           'questionSet', 'encryptedAnswerKey', 'questionCount', 'parentSessionId', 'isDemo'
         ])
         && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
@@ -52,9 +53,11 @@ service cloud.firestore {
         && data.status in ['draft', 'active', 'completed']
         && isValidTimestampStr(data.createdAt)
         && isValidTimestampStr(data.updatedAt)
-        && data.questionSet is list && data.questionSet.size() >= 1 && data.questionSet.size() <= 5
-        && data.encryptedAnswerKey is string && data.encryptedAnswerKey.size() >= 16 && data.encryptedAnswerKey.size() <= 16000
-        && data.questionCount is int && data.questionCount >= 1 && data.questionCount <= 5
+        && (!('doubtDeadline' in data) || data.doubtDeadline == null || isValidTimestampStr(data.doubtDeadline))
+        && (!('doubtDurationHours' in data) || (data.doubtDurationHours is int && data.doubtDurationHours >= 1 && data.doubtDurationHours <= 168))
+        && data.questionSet is list && data.questionSet.size() >= 1 && data.questionSet.size() <= 10
+        && data.encryptedAnswerKey is string && data.encryptedAnswerKey.size() >= 16 && data.encryptedAnswerKey.size() <= 24000
+        && data.questionCount is int && data.questionCount >= 1 && data.questionCount <= 10
         && (!('parentSessionId' in data) || data.parentSessionId == null || isValidId(data.parentSessionId))
         && data.isDemo is bool;
     }
@@ -69,10 +72,10 @@ service cloud.firestore {
           'confidenceRatings', 'submittedAt', 'anonymousSessionTokenHash', 'isDemo'
         ])
         && isValidId(data.sessionId)
-        && data.answers is list && data.answers.size() == 5 && data.answers[0] is int
-        && data.correctFlags is list && data.correctFlags.size() == 5 && data.correctFlags[0] is bool
-        && data.score is int && data.score >= 0 && data.score <= 5
-        && data.confidenceRatings is list && data.confidenceRatings.size() == 5 && data.confidenceRatings[0] is string
+        && data.answers is list && data.answers.size() >= 1 && data.answers.size() <= 10 && data.answers[0] is int
+        && data.correctFlags is list && data.correctFlags.size() >= 1 && data.correctFlags.size() <= 10 && data.correctFlags[0] is bool
+        && data.score is int && data.score >= 0 && data.score <= data.answers.size()
+        && data.confidenceRatings is list && data.confidenceRatings.size() == data.answers.size() && data.confidenceRatings[0] is string
         && isValidTimestampStr(data.submittedAt)
         && isValidHex64(data.anonymousSessionTokenHash)
         && data.isDemo is bool;
@@ -86,7 +89,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'sessionId', 'cleanedDoubt', 'englishVersion', 'language',
-          'redactedSomething', 'unsure', 'topicTag', 'clusterId',
+          'redactedSomething', 'unsure', 'topicTag', 'concept', 'clusterId',
           'upvoteCount', 'createdAt', 'isDemo'
         ])
         && isValidId(data.sessionId)
@@ -96,9 +99,28 @@ service cloud.firestore {
         && data.redactedSomething is bool
         && data.unsure is bool
         && data.topicTag is string && data.topicTag.size() >= 1 && data.topicTag.size() <= 80
+        && (!('concept' in data) || (data.concept is string && data.concept.size() >= 1 && data.concept.size() <= 80))
         && isValidClusterSlug(data.clusterId)
         && data.upvoteCount is int && data.upvoteCount >= 0 && data.upvoteCount <= 100000
         && isValidTimestampStr(data.createdAt)
+        && data.isDemo is bool;
+    }
+
+    function isValidDoubtClustersDoc(data) {
+      return data.keys().hasAll([
+          'sessionId', 'clusters', 'suppressedClusterCount', 'suppressedDoubtCount',
+          'totalDoubtsAnalyzed', 'generatedAt', 'isDemo'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'clusters', 'suppressedClusterCount', 'suppressedDoubtCount',
+          'totalDoubtsAnalyzed', 'generatedAt', 'isDemo'
+        ])
+        && isValidId(data.sessionId)
+        && data.clusters is list && data.clusters.size() <= 12
+        && data.suppressedClusterCount is int && data.suppressedClusterCount >= 0 && data.suppressedClusterCount <= 1000
+        && data.suppressedDoubtCount is int && data.suppressedDoubtCount >= 0 && data.suppressedDoubtCount <= 10000
+        && data.totalDoubtsAnalyzed is int && data.totalDoubtsAnalyzed >= 0 && data.totalDoubtsAnalyzed <= 10000
+        && isValidTimestampStr(data.generatedAt)
         && data.isDemo is bool;
     }
 
@@ -146,7 +168,7 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // Classroom sessions: public read (no PII, answer keys are AES-GCM encrypted)
+    // Classroom sessions
     match /sessions/{sessionId} {
       allow get: if isValidId(sessionId);
       allow list: if resource.data.status in ['draft', 'active', 'completed'];
@@ -156,18 +178,18 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().isDemo == existing().isDemo
         && (
-          // Action: Update draft questions/key before going live
+          // Action: Update draft questions/key/deadline before going live
           (existing().status == 'draft' && incoming().status == 'draft'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['questionSet', 'encryptedAnswerKey', 'questionCount', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['questionSet', 'encryptedAnswerKey', 'questionCount', 'doubtDeadline', 'doubtDurationHours', 'updatedAt']))
           // Action: Activate session (draft -> active)
           || (existing().status == 'draft' && incoming().status == 'active'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'questionSet', 'encryptedAnswerKey', 'questionCount', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'questionSet', 'encryptedAnswerKey', 'questionCount', 'doubtDeadline', 'doubtDurationHours', 'updatedAt']))
           // Action: Complete session (active -> completed)
           || (existing().status == 'active' && incoming().status == 'completed'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
-          // Action: Reopen completed session for live demo or extended quiz (completed -> active)
+          // Action: Reopen completed session (completed -> active)
           || (existing().status == 'completed' && incoming().status == 'active'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'doubtDeadline', 'updatedAt']))
         );
       allow delete: if isValidId(sessionId) && existing().isDemo == true;
     }
@@ -199,6 +221,20 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['upvoteCount'])
         && incoming().upvoteCount == existing().upvoteCount + 1;
       allow delete: if isValidId(doubtId) && existing().isDemo == true;
+    }
+
+    // Semantic Gemini-grouped doubt clusters (privacy-filtered >= 3 doubts)
+    match /doubtClusters/{clusterDocId} {
+      allow get: if isValidId(clusterDocId);
+      allow list: if isValidId(resource.data.sessionId);
+      allow create: if isValidId(clusterDocId)
+        && isValidDoubtClustersDoc(incoming())
+        && exists(/databases/$(database)/documents/sessions/$(incoming().sessionId));
+      allow update: if isValidId(clusterDocId)
+        && isValidDoubtClustersDoc(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clusters', 'suppressedClusterCount', 'suppressedDoubtCount', 'totalDoubtsAnalyzed', 'generatedAt']);
+      allow delete: if isValidId(clusterDocId) && existing().isDemo == true;
     }
 
     // Deduplicated pseudonymous votes

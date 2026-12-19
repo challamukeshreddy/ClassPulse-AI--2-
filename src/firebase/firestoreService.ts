@@ -14,17 +14,24 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './config';
-import { roundTimestampToTenMinutes, slugifyClusterId } from '../utils/analytics';
+import {
+  computeDoubtDeadline,
+  DEFAULT_DOUBT_DURATION_HOURS,
+  roundTimestampToTenMinutes,
+  slugifyClusterId,
+} from '../utils/analytics';
 import { sha256Hex } from '../utils/tokens';
 import type {
   AiTeacherReport,
   CleanedDoubtResult,
   ComparisonDoc,
   ConfidenceRating,
+  DoubtClustersDoc,
   DoubtDoc,
   PublicQuestion,
   QuizResponseDoc,
   ReportDoc,
+  SemanticDoubtCluster,
   SessionDoc,
   SessionStatus,
 } from '../types/classpulse';
@@ -43,6 +50,7 @@ export async function createSessionDoc(params: {
   subject: string;
   topic: string;
   learningMaterial?: string;
+  doubtDurationHours?: number;
   status: SessionStatus;
   questionSet: PublicQuestion[];
   encryptedAnswerKey: string;
@@ -51,6 +59,11 @@ export async function createSessionDoc(params: {
 }): Promise<SessionDoc> {
   const id = params.id || makeDocId('cls');
   const now = roundTimestampToTenMinutes();
+  const durationHours = Math.max(
+    1,
+    Math.min(168, Math.round(params.doubtDurationHours ?? DEFAULT_DOUBT_DURATION_HOURS))
+  );
+  const doubtDeadline = computeDoubtDeadline(durationHours, Date.now());
   const docData: Omit<SessionDoc, 'id'> = {
     subject: params.subject.trim().slice(0, 120),
     topic: params.topic.trim().slice(0, 160),
@@ -58,6 +71,8 @@ export async function createSessionDoc(params: {
     status: params.status,
     createdAt: now,
     updatedAt: now,
+    doubtDurationHours: durationHours,
+    doubtDeadline,
     questionSet: params.questionSet,
     encryptedAnswerKey: params.encryptedAnswerKey,
     questionCount: params.questionSet.length,
@@ -77,14 +92,23 @@ export async function updateSessionDraftQuestions(
   sessionId: string,
   questionSet: PublicQuestion[],
   encryptedAnswerKey: string,
-  activate: boolean
+  activate: boolean,
+  doubtDurationHours?: number
 ): Promise<void> {
   try {
+    const deadlinePatch =
+      activate && doubtDurationHours !== undefined
+        ? {
+            doubtDurationHours: Math.max(1, Math.min(168, Math.round(doubtDurationHours))),
+            doubtDeadline: computeDoubtDeadline(doubtDurationHours, Date.now()),
+          }
+        : {};
     await updateDoc(doc(db, 'sessions', sessionId), {
       questionSet,
       encryptedAnswerKey,
       questionCount: questionSet.length,
       ...(activate ? { status: 'active' } : {}),
+      ...deadlinePatch,
       updatedAt: roundTimestampToTenMinutes(),
     });
   } catch (err) {
@@ -229,7 +253,7 @@ export async function submitQuizResponse(params: {
     sessionId: params.sessionId,
     answers: params.answers.map((v) => Math.max(0, Math.min(3, Math.trunc(v)))),
     correctFlags: params.correctFlags.map(Boolean),
-    score: Math.max(0, Math.min(5, Math.trunc(params.score))),
+    score: Math.max(0, Math.min(params.answers.length || 10, Math.trunc(params.score))),
     confidenceRatings: params.confidenceRatings,
     submittedAt: roundTimestampToTenMinutes(),
     anonymousSessionTokenHash: tokenHash,
@@ -250,7 +274,8 @@ export async function submitCleanedDoubt(params: {
   isDemo: boolean;
 }): Promise<DoubtDoc> {
   const id = makeDocId('dbt');
-  const topicTag = params.cleaned.topicTag.trim().slice(0, 80) || 'General';
+  const concept = (params.cleaned.concept || params.cleaned.topicTag || 'General').trim().slice(0, 80);
+  const topicTag = (params.cleaned.topicTag || concept).trim().slice(0, 80) || 'General';
   const docData: Omit<DoubtDoc, 'id'> = {
     sessionId: params.sessionId,
     cleanedDoubt: params.cleaned.cleanedDoubt.trim().slice(0, 1000),
@@ -259,7 +284,8 @@ export async function submitCleanedDoubt(params: {
     redactedSomething: Boolean(params.cleaned.redactedSomething),
     unsure: Boolean(params.cleaned.unsure),
     topicTag,
-    clusterId: slugifyClusterId(topicTag),
+    concept,
+    clusterId: slugifyClusterId(concept),
     upvoteCount: 0,
     createdAt: roundTimestampToTenMinutes(),
     isDemo: params.isDemo,
@@ -371,6 +397,45 @@ export async function saveComparisonVerdict(params: {
     return { id, ...docData };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `comparisons/${id}`);
+  }
+}
+
+export async function saveDoubtClustersDoc(params: {
+  sessionId: string;
+  clusters: SemanticDoubtCluster[];
+  suppressedClusterCount: number;
+  suppressedDoubtCount: number;
+  totalDoubtsAnalyzed: number;
+  generatedAt: string;
+  isDemo: boolean;
+}): Promise<DoubtClustersDoc> {
+  const id = `grp-${params.sessionId}`;
+  // Enforce Privacy Guard < 3 on client write as well (already enforced server-side)
+  const safeClusters = params.clusters.filter((c) => c.doubtCount >= 3);
+  const docData: Omit<DoubtClustersDoc, 'id'> = {
+    sessionId: params.sessionId,
+    clusters: safeClusters,
+    suppressedClusterCount: Math.max(0, params.suppressedClusterCount),
+    suppressedDoubtCount: Math.max(0, params.suppressedDoubtCount),
+    totalDoubtsAnalyzed: Math.max(0, params.totalDoubtsAnalyzed),
+    generatedAt: params.generatedAt,
+    isDemo: params.isDemo,
+  };
+  try {
+    await setDoc(doc(db, 'doubtClusters', id), docData);
+    return { id, ...docData };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `doubtClusters/${id}`);
+  }
+}
+
+export async function getDoubtClustersDoc(sessionId: string): Promise<DoubtClustersDoc | null> {
+  try {
+    const snap = await getDoc(doc(db, 'doubtClusters', `grp-${sessionId}`));
+    if (!snap.exists()) return null;
+    return { id: snap.id, ...(snap.data() as Omit<DoubtClustersDoc, 'id'>) };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `doubtClusters/grp-${sessionId}`);
   }
 }
 

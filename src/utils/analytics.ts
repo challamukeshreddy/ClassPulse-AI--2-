@@ -11,6 +11,7 @@ import type {
 } from '../types/classpulse';
 
 export const MIN_CLUSTER_SIZE_FOR_TEACHER = 3;
+export const DEFAULT_DOUBT_DURATION_HOURS = 24;
 
 /**
  * Normalizes a human topic tag into a safe Firestore clusterId slug.
@@ -35,6 +36,54 @@ export function roundTimestampToTenMinutes(dateInput: Date | string | number = n
   const tenMinutesMs = 10 * 60 * 1000;
   const rounded = Math.floor(safeMs / tenMinutesMs) * tenMinutesMs;
   return new Date(rounded).toISOString();
+}
+
+/**
+ * Computes an ISO deadline string `durationHours` from a starting timestamp.
+ */
+export function computeDoubtDeadline(
+  durationHours: number = DEFAULT_DOUBT_DURATION_HOURS,
+  fromMs: number = Date.now()
+): string {
+  const safeHours = Math.max(1, Math.min(168, Number.isFinite(durationHours) ? durationHours : DEFAULT_DOUBT_DURATION_HOURS));
+  return new Date(fromMs + safeHours * 60 * 60 * 1000).toISOString();
+}
+
+/**
+ * Returns whether the anonymous doubt portal is currently open.
+ * Legacy sessions without a doubtDeadline remain open by default.
+ */
+export function isDoubtPortalOpen(doubtDeadline?: string | null, nowMs: number = Date.now()): boolean {
+  if (!doubtDeadline) return true;
+  const deadlineMs = new Date(doubtDeadline).getTime();
+  if (!Number.isFinite(deadlineMs)) return true;
+  return nowMs < deadlineMs;
+}
+
+/**
+ * Formats a human-friendly countdown for the doubt portal deadline.
+ * Example: "Doubt submission closes in 18 hours 32 minutes."
+ */
+export function formatDoubtCountdown(doubtDeadline?: string | null, nowMs: number = Date.now()): string {
+  if (!doubtDeadline) return 'Doubt portal is open.';
+  const deadlineMs = new Date(doubtDeadline).getTime();
+  if (!Number.isFinite(deadlineMs)) return 'Doubt portal is open.';
+  const diffMs = deadlineMs - nowMs;
+  if (diffMs <= 0) {
+    return 'Doubt submission is now closed. Previous doubts remain preserved.';
+  }
+  const totalMinutes = Math.ceil(diffMs / (60 * 1000));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    return `Doubt submission closes in ${days} ${days === 1 ? 'day' : 'days'} ${remHours} ${remHours === 1 ? 'hour' : 'hours'}.`;
+  }
+  if (hours > 0) {
+    return `Doubt submission closes in ${hours} ${hours === 1 ? 'hour' : 'hours'} ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
+  }
+  return `Doubt submission closes in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
 }
 
 /**
@@ -65,7 +114,7 @@ export function groupDoubtsWithPrivacy(
 } {
   const map = new Map<string, DoubtDoc[]>();
   for (const d of doubts) {
-    const key = d.clusterId || slugifyClusterId(d.topicTag || 'general');
+    const key = d.clusterId || slugifyClusterId(d.concept || d.topicTag || 'general');
     const existing = map.get(key);
     if (existing) {
       existing.push(d);
@@ -82,7 +131,7 @@ export function groupDoubtsWithPrivacy(
     const suppressed = sorted.length < minClusterSize;
     allClusters.push({
       clusterId,
-      topicTag: sorted[0]?.topicTag || clusterId,
+      topicTag: sorted[0]?.concept || sorted[0]?.topicTag || clusterId,
       count: sorted.length,
       totalUpvotes,
       sampleDoubts: suppressed ? [] : sorted,
@@ -107,6 +156,7 @@ export function groupDoubtsWithPrivacy(
 
 /**
  * Deterministic application-side quiz & doubt statistics calculator.
+ * Supports variable question counts (e.g., 3, 5, 7, 10).
  * Gemini never computes these numbers — it only interprets them.
  */
 export function calculateSessionStats(
@@ -115,7 +165,7 @@ export function calculateSessionStats(
   doubts: DoubtDoc[],
   minClusterSize: number = MIN_CLUSTER_SIZE_FOR_TEACHER
 ): SessionStats {
-  const qCount = Math.max(questions.length, 5);
+  const qCount = questions.length > 0 ? questions.length : 5;
   const participantCount = responses.length;
 
   const distributionCounts = new Array<number>(qCount + 1).fill(0);
@@ -200,6 +250,7 @@ export function calculateSessionStats(
   } = groupDoubtsWithPrivacy(doubts, minClusterSize);
 
   return {
+    questionCount: qCount,
     participantCount,
     averageScore,
     averageScorePercent,

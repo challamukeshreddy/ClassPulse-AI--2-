@@ -10,6 +10,8 @@ import {
   AlertCircle,
   ShieldCheck,
   Languages,
+  Clock,
+  Shuffle,
 } from 'lucide-react';
 import {
   getSessionById,
@@ -27,7 +29,11 @@ import {
   markLocalDoubtVoted,
   markQuizSubmittedLocally,
 } from '../utils/tokens';
-import { formatCoarseTime } from '../utils/analytics';
+import {
+  formatCoarseTime,
+  formatDoubtCountdown,
+  isDoubtPortalOpen,
+} from '../utils/analytics';
 import type { ConfidenceRating, DoubtDoc, SessionDoc } from '../types/classpulse';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D'];
@@ -47,6 +53,19 @@ interface QuestionFeedback {
   explanation: string;
 }
 
+const FUN_NICKNAMES = [
+  'Curious Owl',
+  'Quick Fox',
+  'Bright Star',
+  'Quiet Spark',
+  'Calm River',
+  'Swift Hawk',
+  'Bold Comet',
+  'Wise Panda',
+];
+
+const DOUBT_COOLDOWN_SECONDS = 15;
+
 export function StudentPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
 
@@ -54,16 +73,13 @@ export function StudentPage() {
   const [loadingSession, setLoadingSession] = useState(true);
   const [sessionError, setSessionError] = useState<string | null>(null);
 
+  // Strictly ephemeral nickname for the student's own screen only (NEVER persisted or sent to any API)
+  const [tempNickname, setTempNickname] = useState('');
+
   const [step, setStep] = useState<StudentStep>('welcome');
   const [currentIdx, setCurrentIdx] = useState(0);
-  const [answers, setAnswers] = useState<(number | null)[]>([null, null, null, null, null]);
-  const [confidenceRatings, setConfidenceRatings] = useState<ConfidenceRating[]>([
-    'skipped',
-    'skipped',
-    'skipped',
-    'skipped',
-    'skipped',
-  ]);
+  const [answers, setAnswers] = useState<(number | null)[]>([]);
+  const [confidenceRatings, setConfidenceRatings] = useState<ConfidenceRating[]>([]);
   const [pendingConfidence, setPendingConfidence] = useState<ConfidenceRating>('skipped');
   const [feedbackMap, setFeedbackMap] = useState<Record<number, QuestionFeedback>>({});
   const [checkingAnswer, setCheckingAnswer] = useState(false);
@@ -73,9 +89,13 @@ export function StudentPage() {
   const [finalScore, setFinalScore] = useState<number | null>(null);
   const [alreadySubmitted, setAlreadySubmitted] = useState(false);
 
+  // Doubt portal deadline live clock (ticks every 30s)
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
   // Anonymous Doubt & Live Feed state
   const [doubtText, setDoubtText] = useState('');
   const [cleaningDoubt, setCleaningDoubt] = useState(false);
+  const [doubtCooldownLeft, setDoubtCooldownLeft] = useState(0);
   const [doubtError, setDoubtError] = useState<string | null>(null);
   const [doubtSuccessNotice, setDoubtSuccessNotice] = useState<string | null>(null);
   const [doubts, setDoubts] = useState<DoubtDoc[]>([]);
@@ -105,6 +125,9 @@ export function StudentPage() {
           setSessionError('This classroom session was not found. Double-check the QR code or session link.');
         } else {
           setSession(found);
+          const count = found.questionSet.length || found.questionCount || 5;
+          setAnswers(new Array<number | null>(count).fill(null));
+          setConfidenceRatings(new Array<ConfidenceRating>(count).fill('skipped'));
         }
       })
       .catch((err) => {
@@ -131,6 +154,17 @@ export function StudentPage() {
     );
     return unsub;
   }, [sessionId, session]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (doubtCooldownLeft <= 0) return;
+    const id = window.setTimeout(() => setDoubtCooldownLeft((prev) => Math.max(0, prev - 1)), 1000);
+    return () => window.clearTimeout(id);
+  }, [doubtCooldownLeft]);
 
   const handleSelectOption = async (optionIdx: number) => {
     if (!session || checkingAnswer) return;
@@ -228,6 +262,14 @@ export function StudentPage() {
   const handleSubmitDoubt = async (e: FormEvent) => {
     e.preventDefault();
     if (!session) return;
+    if (!isDoubtPortalOpen(session.doubtDeadline, Date.now())) {
+      setDoubtError('Doubt submission is now closed. Previous doubts remain visible below.');
+      return;
+    }
+    if (doubtCooldownLeft > 0) {
+      setDoubtError(`Please wait ${doubtCooldownLeft} seconds before submitting another doubt.`);
+      return;
+    }
     const raw = doubtText.trim();
     if (raw.length < 3) {
       setDoubtError('Please write your doubt (at least 3 characters).');
@@ -248,6 +290,7 @@ export function StudentPage() {
       });
 
       setDoubtText('');
+      setDoubtCooldownLeft(DOUBT_COOLDOWN_SECONDS);
       const parts = [`Shared anonymously (${cleaned.language}).`];
       if (cleaned.redactedSomething) {
         parts.push('Identifying details were removed before saving.');
@@ -323,7 +366,13 @@ export function StudentPage() {
 
   const currentQuestion = session.questionSet[currentIdx];
   const currentFeedback = feedbackMap[currentIdx];
-  const progressPercent = Math.round(((currentIdx + (currentFeedback ? 1 : 0)) / session.questionSet.length) * 100);
+  const progressPercent =
+    session.questionSet.length > 0
+      ? Math.round(((currentIdx + (currentFeedback ? 1 : 0)) / session.questionSet.length) * 100)
+      : 0;
+  const portalOpen = isDoubtPortalOpen(session.doubtDeadline, nowMs);
+  const countdownText = formatDoubtCountdown(session.doubtDeadline, nowMs);
+  const displayNickname = tempNickname.trim();
 
   return (
     <div className="min-h-screen bg-[#F7F8FC] flex flex-col">
@@ -361,9 +410,42 @@ export function StudentPage() {
             <h1 className="font-display text-3xl font-extrabold text-slate-900 mb-3 text-balance">
               {session.topic}
             </h1>
-            <p className="text-sm sm:text-base text-slate-600 mb-8 max-w-sm mx-auto leading-relaxed">
-              Answer 5 quick questions and ask any doubt anonymously in English, Telugu, or mixed language. No login or name needed.
+            <p className="text-sm sm:text-base text-slate-600 mb-6 max-w-sm mx-auto leading-relaxed">
+              Answer {session.questionSet.length} quick questions and ask any doubt anonymously in English, Telugu, or mixed language. No login or real name needed.
             </p>
+
+            {/* Optional temporary fun nickname (strictly local in-memory React state, never saved or sent) */}
+            {!alreadySubmitted && session.status === 'active' && (
+              <div className="max-w-xs mx-auto mb-6 text-left">
+                <label htmlFor="temp-nickname" className="block text-xs font-medium text-slate-600 mb-1.5">
+                  Optional fun nickname (stays on this screen only)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="temp-nickname"
+                    type="text"
+                    value={tempNickname}
+                    onChange={(e) => setTempNickname(e.target.value.slice(0, 24))}
+                    placeholder="e.g., Curious Owl"
+                    className="flex-1 min-w-0 rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#3152E0]/30 focus:border-[#3152E0]"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Pick random fun nickname"
+                    onClick={() => {
+                      const next = FUN_NICKNAMES[Math.floor(Math.random() * FUN_NICKNAMES.length)];
+                      setTempNickname(next);
+                    }}
+                    className="w-10 h-10 rounded-xl border border-slate-200 hover:bg-slate-50 flex items-center justify-center text-slate-600 shrink-0"
+                  >
+                    <Shuffle className="w-4 h-4" />
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Never sent to the server or linked to your quiz answers or doubts.
+                </p>
+              </div>
+            )}
 
             {alreadySubmitted ? (
               <div className="space-y-3">
@@ -418,6 +500,7 @@ export function StudentPage() {
                   Question {currentIdx + 1} of {session.questionSet.length}
                 </span>
                 <span>
+                  {displayNickname ? `${displayNickname} · ` : ''}
                   {currentQuestion.conceptTag} · {currentQuestion.difficulty}
                 </span>
               </div>
@@ -556,19 +639,21 @@ export function StudentPage() {
           <div className="space-y-6">
             {finalScore !== null && (
               <section className="bg-white border border-slate-200 rounded-3xl p-6 text-center">
-                <p className="text-xs font-semibold text-teal-700 mb-1">Quiz complete</p>
+                <p className="text-xs font-semibold text-teal-700 mb-1">
+                  {displayNickname ? `Great work, ${displayNickname}` : 'Quiz complete'}
+                </p>
                 <p className="font-mono tabular-nums text-5xl font-bold text-slate-900 my-2">
                   {finalScore}/{session.questionSet.length}
                 </p>
                 <p className="text-sm text-slate-600">
-                  Saved anonymously — no name, email, or IP recorded.
+                  Saved anonymously — no name, nickname, email, or IP recorded.
                 </p>
               </section>
             )}
 
-            {/* Anonymous Doubt Box */}
+            {/* Anonymous Doubt Box (with 24-hour countdown & automatic close) */}
             <section className="bg-white border border-slate-200 rounded-3xl p-6">
-              <div className="flex items-start gap-3 mb-4">
+              <div className="flex items-start gap-3 mb-3">
                 <div className="w-10 h-10 rounded-xl bg-indigo-50 text-[#3152E0] flex items-center justify-center shrink-0">
                   <Languages className="w-5 h-5" />
                 </div>
@@ -582,59 +667,81 @@ export function StudentPage() {
                 </div>
               </div>
 
-              <form onSubmit={handleSubmitDoubt} className="space-y-3">
-                <textarea
-                  aria-label="Ask your doubt anonymously"
-                  value={doubtText}
-                  onChange={(e) => setDoubtText(e.target.value)}
-                  placeholder="Example: Recursion lo base case miss aithe enduku error vastundi? (Don’t include your name or seat)"
-                  rows={3}
-                  maxLength={1200}
-                  disabled={cleaningDoubt}
-                  className="w-full rounded-xl border border-slate-300 px-3.5 py-3 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#3152E0]/30 focus:border-[#3152E0] resize-none"
-                />
+              <div
+                className={`mb-4 rounded-xl border px-3 py-2 flex items-center gap-2 text-xs font-medium ${
+                  portalOpen
+                    ? 'bg-indigo-50/70 border-indigo-100 text-indigo-900'
+                    : 'bg-slate-100 border-slate-200 text-slate-700'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span>{countdownText}</span>
+              </div>
 
-                {doubtError && (
-                  <div role="alert" className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start justify-between gap-3">
-                    <span className="flex items-start gap-2">
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                      {doubtError}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setDoubtError(null)}
-                      className="font-semibold underline whitespace-nowrap"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                )}
+              {portalOpen ? (
+                <form onSubmit={handleSubmitDoubt} className="space-y-3">
+                  <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                    Privacy reminder: Please do not include your name, roll number, phone number, email, or seat clues.
+                  </p>
+                  <textarea
+                    aria-label="Ask your doubt anonymously"
+                    value={doubtText}
+                    onChange={(e) => setDoubtText(e.target.value)}
+                    placeholder="Example: Recursion lo base case miss aithe enduku error vastundi?"
+                    rows={3}
+                    maxLength={1200}
+                    disabled={cleaningDoubt}
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-3 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#3152E0]/30 focus:border-[#3152E0] resize-none"
+                  />
 
-                {doubtSuccessNotice && (
-                  <div className="bg-teal-50 border border-teal-200 rounded-xl p-3 text-xs text-teal-900 flex items-start gap-2">
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{doubtSuccessNotice}</span>
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={cleaningDoubt || doubtText.trim().length < 3}
-                  className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#3152E0] hover:bg-[#2541BA] disabled:opacity-50 text-white text-sm font-semibold pulse-transition"
-                >
-                  {cleaningDoubt ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                      Cleaning &amp; translating…
-                    </>
-                  ) : (
-                    <>
-                      <Send className="w-4 h-4" />
-                      Clean &amp; Post Anonymously
-                    </>
+                  {doubtError && (
+                    <div role="alert" className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start justify-between gap-3">
+                      <span className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        {doubtError}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setDoubtError(null)}
+                        className="font-semibold underline whitespace-nowrap"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   )}
-                </button>
-              </form>
+
+                  {doubtSuccessNotice && (
+                    <div className="bg-teal-50 border border-teal-200 rounded-xl p-3 text-xs text-teal-900 flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{doubtSuccessNotice}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={cleaningDoubt || doubtCooldownLeft > 0 || doubtText.trim().length < 3}
+                    className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#3152E0] hover:bg-[#2541BA] disabled:opacity-50 text-white text-sm font-semibold pulse-transition"
+                  >
+                    {cleaningDoubt ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        Cleaning &amp; translating…
+                      </>
+                    ) : doubtCooldownLeft > 0 ? (
+                      `Wait ${doubtCooldownLeft}s before next doubt`
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" />
+                        Clean &amp; Post Anonymously
+                      </>
+                    )}
+                  </button>
+                </form>
+              ) : (
+                <p className="text-sm text-slate-600 py-2">
+                  The submission window for this session has ended. All previously submitted anonymous doubts remain preserved below.
+                </p>
+              )}
             </section>
 
             {/* Student Doubt Feed with Upvotes */}
@@ -665,7 +772,7 @@ export function StudentPage() {
                     >
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <p className="text-xs text-slate-500">
-                          {doubt.topicTag} · {doubt.language} · {formatCoarseTime(doubt.createdAt)}
+                          {doubt.concept || doubt.topicTag} · {doubt.language} · {formatCoarseTime(doubt.createdAt)}
                         </p>
                         <p className="text-sm font-medium text-slate-900 leading-relaxed">
                           {doubt.cleanedDoubt}

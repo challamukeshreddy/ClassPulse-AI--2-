@@ -16,13 +16,17 @@ import {
   CheckCircle2,
   Maximize2,
   ShieldCheck,
+  Clock,
+  Sparkles,
 } from 'lucide-react';
 import {
   createSessionDoc,
   fetchSessionResponsesOnce,
   getComparisonVerdict,
+  getDoubtClustersDoc,
   getSessionReport,
   saveComparisonVerdict,
+  saveDoubtClustersDoc,
   saveSessionReport,
   setSessionStatus,
   subscribeSessionDoubts,
@@ -40,14 +44,18 @@ import {
   analyzeSessionApi,
   compareSessionsApi,
   generateQuizApi,
+  groupDoubtsApi,
   loginTeacher,
   revealAnswerKeysApi,
+  sealAnswerKeysApi,
 } from '../services/api';
 import {
   buildRecoveryComparison,
   calculateSessionStats,
   formatCoarseTime,
+  formatDoubtCountdown,
   getSafeDoubtsForReport,
+  isDoubtPortalOpen,
 } from '../utils/analytics';
 import { PrivacyGuardPanel } from '../components/PrivacyGuardPanel';
 import { QuizCharts } from '../components/QuizCharts';
@@ -59,6 +67,7 @@ import { QuestionReview } from '../components/QuestionReview';
 import type {
   AnswerKeyEntry,
   ComparisonDoc,
+  DoubtClustersDoc,
   DoubtDoc,
   PublicQuestion,
   QuizResponseDoc,
@@ -85,9 +94,15 @@ export function TeacherPage() {
   // Real-time data for selected session
   const [responses, setResponses] = useState<QuizResponseDoc[]>([]);
   const [doubts, setDoubts] = useState<DoubtDoc[]>([]);
+  const [doubtClustersDoc, setDoubtClustersDoc] = useState<DoubtClustersDoc | null>(null);
+  const [groupingDoubts, setGroupingDoubts] = useState(false);
+  const [groupingError, setGroupingError] = useState<string | null>(null);
   const [reportDoc, setReportDoc] = useState<ReportDoc | null>(null);
   const [generatingReport, setGeneratingReport] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
+
+  // Live countdown clock for doubt portal
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Create session & quiz generation flow
   const [showCreator, setShowCreator] = useState(false);
@@ -99,6 +114,7 @@ export function TeacherPage() {
   const [reviewSession, setReviewSession] = useState<SessionDoc | null>(null);
   const [reviewQuestions, setReviewQuestions] = useState<PublicQuestion[]>([]);
   const [reviewAnswerKeys, setReviewAnswerKeys] = useState<AnswerKeyEntry[]>([]);
+  const [reviewDirty, setReviewDirty] = useState(false);
   const [regeneratingQuiz, setRegeneratingQuiz] = useState(false);
   const [activatingSession, setActivatingSession] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
@@ -229,10 +245,17 @@ export function TeacherPage() {
 
     setReportDoc(null);
     setReportError(null);
+    setDoubtClustersDoc(null);
+    setGroupingError(null);
     getSessionReport(selectedSession.id)
       .then(setReportDoc)
       .catch(() => {
         // Leave report empty if fetch fails
+      });
+    getDoubtClustersDoc(selectedSession.id)
+      .then(setDoubtClustersDoc)
+      .catch(() => {
+        // Leave semantic clusters empty if fetch fails
       });
 
     return () => {
@@ -240,6 +263,11 @@ export function TeacherPage() {
       unsubDoubts();
     };
   }, [teacherToken, selectedSession?.id]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   // Load comparison datasets when Recovery Loop tab is active
   useEffect(() => {
@@ -287,6 +315,8 @@ export function TeacherPage() {
   const handleCreateSession = async (values: {
     subject: string;
     topic: string;
+    questionCount: number;
+    doubtDurationHours: number;
     learningMaterial: string;
   }) => {
     if (!teacherToken) return;
@@ -296,6 +326,7 @@ export function TeacherPage() {
       const generated = await generateQuizApi(teacherToken, {
         subject: values.subject,
         topic: values.topic,
+        questionCount: values.questionCount,
         learningMaterial: values.learningMaterial,
         isFollowUp: Boolean(followUpParent),
         previousConcepts: followUpParent
@@ -307,6 +338,7 @@ export function TeacherPage() {
         subject: values.subject,
         topic: values.topic,
         learningMaterial: values.learningMaterial,
+        doubtDurationHours: values.doubtDurationHours,
         status: 'draft',
         questionSet: generated.publicQuestions,
         encryptedAnswerKey: generated.encryptedAnswerKey,
@@ -317,6 +349,7 @@ export function TeacherPage() {
       setReviewSession(created);
       setReviewQuestions(generated.publicQuestions);
       setReviewAnswerKeys(generated.answerKeys);
+      setReviewDirty(false);
       setSelectedSessionId(created.id);
       setShowCreator(false);
       setFollowUpParent(null);
@@ -336,12 +369,19 @@ export function TeacherPage() {
       setReviewSession(s);
       setReviewQuestions(s.questionSet);
       setReviewAnswerKeys(keys);
+      setReviewDirty(false);
     } catch (err) {
       setActionBanner({
         kind: 'error',
         text: err instanceof Error ? err.message : 'Could not decrypt draft answer key.',
       });
     }
+  };
+
+  const handleUpdateDraft = (nextQuestions: PublicQuestion[], nextKeys: AnswerKeyEntry[]) => {
+    setReviewQuestions(nextQuestions);
+    setReviewAnswerKeys(nextKeys);
+    setReviewDirty(true);
   };
 
   const handleRegenerateReview = async () => {
@@ -352,6 +392,7 @@ export function TeacherPage() {
       const generated = await generateQuizApi(teacherToken, {
         subject: reviewSession.subject,
         topic: reviewSession.topic,
+        questionCount: reviewQuestions.length || reviewSession.questionCount || 5,
         learningMaterial: reviewSession.learningMaterial,
         isFollowUp: Boolean(reviewSession.parentSessionId),
       });
@@ -363,12 +404,14 @@ export function TeacherPage() {
       );
       setReviewQuestions(generated.publicQuestions);
       setReviewAnswerKeys(generated.answerKeys);
+      setReviewDirty(false);
       setReviewSession((prev) =>
         prev
           ? {
               ...prev,
               questionSet: generated.publicQuestions,
               encryptedAnswerKey: generated.encryptedAnswerKey,
+              questionCount: generated.publicQuestions.length,
             }
           : prev
       );
@@ -380,15 +423,22 @@ export function TeacherPage() {
   };
 
   const handleApproveAndLaunch = async () => {
-    if (!reviewSession) return;
+    if (!teacherToken || !reviewSession) return;
     setActivatingSession(true);
     setReviewError(null);
     try {
+      let encryptedKeyToSave = reviewSession.encryptedAnswerKey;
+      if (reviewDirty) {
+        const sealed = await sealAnswerKeysApi(teacherToken, reviewAnswerKeys);
+        encryptedKeyToSave = sealed.encryptedAnswerKey;
+      }
+
       await updateSessionDraftQuestions(
         reviewSession.id,
         reviewQuestions,
-        reviewSession.encryptedAnswerKey,
-        true
+        encryptedKeyToSave,
+        true,
+        reviewSession.doubtDurationHours
       );
       setSelectedSessionId(reviewSession.id);
       if (reviewSession.parentSessionId) {
@@ -396,6 +446,7 @@ export function TeacherPage() {
         setFollowUpCompId(reviewSession.id);
       }
       setReviewSession(null);
+      setReviewDirty(false);
       setActiveTab('live');
       setShowQrModal(true);
       setActionBanner({
@@ -425,6 +476,38 @@ export function TeacherPage() {
     }
   };
 
+  const handleGroupDoubts = async () => {
+    if (!teacherToken || !selectedSession || doubts.length === 0) return;
+    setGroupingDoubts(true);
+    setGroupingError(null);
+    try {
+      const grouped = await groupDoubtsApi(teacherToken, {
+        topic: selectedSession.topic,
+        doubts: doubts.map((d) => ({
+          englishVersion: d.englishVersion,
+          language: d.language,
+          concept: d.concept || d.topicTag,
+        })),
+      });
+      const saved = await saveDoubtClustersDoc({
+        sessionId: selectedSession.id,
+        clusters: grouped.clusters,
+        suppressedClusterCount: grouped.suppressedClusterCount,
+        suppressedDoubtCount: grouped.suppressedDoubtCount,
+        totalDoubtsAnalyzed: grouped.totalDoubtsAnalyzed,
+        generatedAt: grouped.generatedAt,
+        isDemo: selectedSession.isDemo,
+      });
+      setDoubtClustersDoc(saved);
+    } catch (err) {
+      setGroupingError(
+        err instanceof Error ? err.message : 'Semantic doubt grouping failed. Please retry.'
+      );
+    } finally {
+      setGroupingDoubts(false);
+    }
+  };
+
   const handleGenerateReport = async () => {
     if (!teacherToken || !selectedSession || !stats) return;
     setGeneratingReport(true);
@@ -436,6 +519,7 @@ export function TeacherPage() {
         topic: selectedSession.topic,
         subject: selectedSession.subject,
         stats: {
+          questionCount: stats.questionCount,
           participantCount: stats.participantCount,
           averageScore: stats.averageScore,
           averageScorePercent: stats.averageScorePercent,
@@ -461,15 +545,17 @@ export function TeacherPage() {
         doubts: safeDoubts.map((d) => ({
           englishVersion: d.englishVersion,
           language: d.language,
-          topicTag: d.topicTag,
+          topicTag: d.concept || d.topicTag,
           upvoteCount: d.upvoteCount,
         })),
+        groupedDoubts: doubtClustersDoc?.clusters.filter((c) => c.doubtCount >= 3) ?? [],
       });
 
       const saved = await saveSessionReport({
         sessionId: selectedSession.id,
         report,
         statsSnapshot: {
+          questionCount: stats.questionCount,
           participantCount: stats.participantCount,
           averageScore: stats.averageScore,
           averageScorePercent: stats.averageScorePercent,
@@ -751,6 +837,7 @@ export function TeacherPage() {
             regenerating={regeneratingQuiz}
             activating={activatingSession}
             error={reviewError}
+            onUpdateDraft={handleUpdateDraft}
             onRegenerate={handleRegenerateReview}
             onApproveAndLaunch={handleApproveAndLaunch}
             onBack={() => setReviewSession(null)}
@@ -955,6 +1042,14 @@ export function TeacherPage() {
                   {selectedSession.topic}
                 </h1>
 
+                <p className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                  <Clock className="w-3.5 h-3.5 text-[#3152E0] shrink-0" />
+                  <span>
+                    {formatDoubtCountdown(selectedSession.doubtDeadline, nowMs)}
+                    {isDoubtPortalOpen(selectedSession.doubtDeadline, nowMs) ? '' : ' (Closed)'}
+                  </span>
+                </p>
+
                 <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   {selectedSession.status === 'draft' && (
                     <button
@@ -1077,7 +1172,7 @@ export function TeacherPage() {
                 <p className="text-xs text-slate-500 mb-1">Average quiz score</p>
                 <p className="font-mono tabular-nums text-3xl font-bold text-slate-900">
                   {stats.averageScore.toFixed(1)}
-                  <span className="text-lg text-slate-400 font-normal">/5</span>
+                  <span className="text-lg text-slate-400 font-normal">/{stats.questionCount}</span>
                 </p>
                 <p className="text-xs text-teal-700 font-medium mt-1 tabular-nums">
                   {stats.averageScorePercent}% class average
@@ -1111,22 +1206,108 @@ export function TeacherPage() {
             {/* Visible Privacy Guard Panel */}
             <PrivacyGuardPanel stats={stats} />
 
-            {/* Privacy-Filtered Doubt Clusters */}
-            <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
+            {/* Semantic Gemini Doubt Clusters + Privacy Guard */}
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h2 className="font-display text-lg font-bold text-slate-900">
                     Grouped doubt themes
                   </h2>
-                  <p className="text-xs text-slate-500">
-                    Only clusters with 3 or more doubts are shown. Sample questions from smaller groups are suppressed.
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Only groups with 3 or more doubt submissions are shown. Counts represent anonymous submissions, not unique students.
                   </p>
                 </div>
-                <span className="inline-flex items-center gap-1.5 text-xs text-teal-700 font-medium">
-                  <ShieldCheck className="w-4 h-4" />
-                  Privacy threshold: ≥ 3 doubts
-                </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="inline-flex items-center gap-1.5 text-xs text-teal-700 font-medium">
+                    <ShieldCheck className="w-4 h-4" />
+                    Privacy threshold: ≥ 3
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleGroupDoubts}
+                    disabled={groupingDoubts || doubts.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#3152E0] hover:bg-[#2541BA] disabled:opacity-50 text-white text-xs font-semibold pulse-transition whitespace-nowrap"
+                  >
+                    {groupingDoubts ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        Grouping…
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        {doubtClustersDoc ? 'Re-group with Gemini' : 'Group Doubts with Gemini'}
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
+
+              {groupingError && (
+                <div role="alert" className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-center justify-between gap-3">
+                  <span className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    {groupingError}
+                  </span>
+                  <button type="button" onClick={handleGroupDoubts} className="underline font-semibold whitespace-nowrap">
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {doubtClustersDoc && doubtClustersDoc.clusters.length > 0 && (
+                <div className="space-y-3 pb-4 border-b border-slate-100">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs text-slate-600">
+                    <span className="font-semibold text-[#3152E0]">
+                      Gemini semantic clusters ({doubtClustersDoc.totalDoubtsAnalyzed} doubt submissions analyzed)
+                    </span>
+                    <span className="font-mono tabular-nums text-slate-500">
+                      Updated {formatCoarseTime(doubtClustersDoc.generatedAt)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {doubtClustersDoc.clusters
+                      .filter((c) => c.doubtCount >= 3)
+                      .map((c, idx) => (
+                        <article
+                          key={`${c.topic}-${idx}`}
+                          className="border border-indigo-100 bg-indigo-50/30 rounded-xl p-4 space-y-2.5"
+                        >
+                          <div className="flex items-baseline justify-between gap-2">
+                            <h3 className="font-display text-sm font-bold text-slate-900">
+                              {c.topic}
+                            </h3>
+                            <span className="font-mono tabular-nums text-xs font-semibold text-[#3152E0] whitespace-nowrap">
+                              {c.doubtCount} doubt submissions
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-800 leading-relaxed">
+                            <strong className="font-semibold">Misconception: </strong>
+                            {c.misconception}
+                          </p>
+                          <p className="text-xs text-slate-600 leading-relaxed">
+                            <strong className="font-semibold text-slate-700">Why it’s confusing: </strong>
+                            {c.confusionReason}
+                          </p>
+                          {c.representativeDoubts.length > 0 && (
+                            <div className="pt-2 border-t border-indigo-100 space-y-1">
+                              {c.representativeDoubts.slice(0, 2).map((rep, rIdx) => (
+                                <p key={rIdx} className="text-xs text-slate-600 italic">
+                                  “{rep}”
+                                </p>
+                              ))}
+                            </div>
+                          )}
+                        </article>
+                      ))}
+                  </div>
+                  {doubtClustersDoc.suppressedClusterCount > 0 && (
+                    <p className="text-xs text-slate-500">
+                      {doubtClustersDoc.suppressedClusterCount} small semantic cluster{doubtClustersDoc.suppressedClusterCount === 1 ? '' : 's'} ({doubtClustersDoc.suppressedDoubtCount} doubt submissions) suppressed by Privacy Guard (&lt; 3 threshold).
+                    </p>
+                  )}
+                </div>
+              )}
 
               {stats.visibleClusters.length === 0 ? (
                 <p className="text-sm text-slate-500 py-6 text-center">
@@ -1144,7 +1325,7 @@ export function TeacherPage() {
                           {cluster.topicTag}
                         </h3>
                         <span className="font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
-                          {cluster.count} doubts · {cluster.totalUpvotes} upvotes
+                          {cluster.count} submissions · {cluster.totalUpvotes} upvotes
                         </span>
                       </div>
                       <p className="text-xs text-slate-500">
@@ -1167,7 +1348,7 @@ export function TeacherPage() {
 
               {stats.suppressedClustersCount > 0 && (
                 <p className="text-xs text-slate-500 pt-2 border-t border-slate-100">
-                  {stats.suppressedClustersCount} small topic cluster{stats.suppressedClustersCount === 1 ? '' : 's'} ({stats.suppressedDoubtsCount} doubt{stats.suppressedDoubtsCount === 1 ? '' : 's'}) intentionally suppressed to protect student privacy.
+                  {stats.suppressedClustersCount} small topic cluster{stats.suppressedClustersCount === 1 ? '' : 's'} ({stats.suppressedDoubtsCount} doubt submission{stats.suppressedDoubtsCount === 1 ? '' : 's'}) intentionally suppressed to protect student privacy.
                 </p>
               )}
             </section>
@@ -1259,21 +1440,22 @@ export function TeacherPage() {
       </main>
 
       <footer className="w-full max-w-7xl mx-auto px-6 py-6 border-t border-slate-200/80 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4">
-        <span>Numbers calculated by ClassPulse AI. Learning insights powered by Google Gemini.</span>
+        <span>Class statistics calculated by ClassPulse AI. Learning insights powered by Google Gemini.</span>
         <span>Demo gate active · Teacher dashboard</span>
       </footer>
 
       {showCreator && (
         <SessionCreator
-          title={followUpParent ? `Start follow-up quiz: ${followUpParent.topic}` : 'Start a new session'}
+          title={followUpParent ? `Start follow-up quiz: ${followUpParent.topic}` : 'Create new session'}
           subtitle={
             followUpParent
-              ? 'Creates a linked follow-up session with 5 fresh diagnostic questions covering the same concepts.'
-              : 'Gemini will generate 5 topic-specific MCQs for your review before students join.'
+              ? 'Creates a linked follow-up session with fresh diagnostic questions covering the same concepts.'
+              : 'Choose question count and doubt portal duration, then review and edit generated questions before going live.'
           }
           initialSubject={followUpParent?.subject || ''}
           initialTopic={followUpParent?.topic || ''}
           initialMaterial={followUpParent?.learningMaterial || ''}
+          initialQuestionCount={followUpParent?.questionCount || 5}
           isFollowUp={Boolean(followUpParent)}
           loading={creatingQuiz}
           error={createError}

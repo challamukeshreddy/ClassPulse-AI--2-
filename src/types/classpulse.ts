@@ -1,9 +1,9 @@
 /**
  * Shared TypeScript interfaces for ClassPulse AI.
  *
- * Notice the strict separation between PublicQuestion (safe to store in Firestore
- * and send to students before submission) and FullQuestion (contains answer key
- * & explanation, encrypted inside sessions.encryptedAnswerKey).
+ * Strict privacy separation:
+ * - PublicQuestion omits correctAnswerIndex & explanation (encrypted inside sessions.encryptedAnswerKey).
+ * - Optional student quiz nicknames stay strictly in ephemeral React state and are NEVER persisted.
  */
 
 export type SessionStatus = 'draft' | 'active' | 'completed';
@@ -43,6 +43,8 @@ export interface SessionDoc {
   status: SessionStatus;
   createdAt: string;
   updatedAt: string;
+  doubtDeadline?: string;
+  doubtDurationHours?: number;
   questionSet: PublicQuestion[];
   encryptedAnswerKey: string;
   questionCount: number;
@@ -71,6 +73,7 @@ export interface DoubtDoc {
   redactedSomething: boolean;
   unsure: boolean;
   topicTag: string;
+  concept?: string;
   clusterId: string;
   upvoteCount: number;
   createdAt: string;
@@ -85,6 +88,27 @@ export interface DoubtCluster {
   sampleDoubts: DoubtDoc[];
   languages: string[];
   suppressed: boolean;
+}
+
+/** Semantic Gemini-grouped doubt cluster stored in Firestore doubtClusters */
+export interface SemanticDoubtCluster {
+  topic: string;
+  doubtCount: number;
+  representativeDoubts: string[];
+  misconception: string;
+  confusionReason: string;
+  suppressed?: boolean;
+}
+
+export interface DoubtClustersDoc {
+  id: string;
+  sessionId: string;
+  clusters: SemanticDoubtCluster[];
+  suppressedClusterCount: number;
+  suppressedDoubtCount: number;
+  totalDoubtsAnalyzed: number;
+  generatedAt: string;
+  isDemo: boolean;
 }
 
 export interface ScoreBucket {
@@ -111,6 +135,7 @@ export interface QuestionStat {
 }
 
 export interface SessionStats {
+  questionCount: number;
   participantCount: number;
   averageScore: number;
   averageScorePercent: number;
@@ -126,24 +151,32 @@ export interface SessionStats {
   suppressedDoubtsCount: number;
 }
 
-export interface AiReportTopic {
+export interface AiConfusingTopic {
   topic: string;
-  studentCount: number;
+  doubtCount: number;
   sampleDoubts: string[];
   misconception: string;
+  suggestion: string;
+}
+
+export interface AiWeakQuizConcept {
+  concept: string;
+  correctPercentage: number;
+  explanation: string;
 }
 
 export interface AiRevisionStep {
   duration: string;
-  activity: string;
-  objective: string;
+  topic: string;
+  teachingActivity: string;
 }
 
 export interface AiTeacherReport {
-  topTopics: AiReportTopic[];
-  weakConcepts: string[];
-  revisionPlan: AiRevisionStep[];
   twoMinuteBrief: string;
+  topConfusingTopics: AiConfusingTopic[];
+  weakQuizConcepts: AiWeakQuizConcept[];
+  overallClassUnderstanding: string;
+  revisionPlan: AiRevisionStep[];
   nextClassSuggestion: string;
 }
 
@@ -152,6 +185,7 @@ export interface ReportDoc {
   sessionId: string;
   generatedReport: AiTeacherReport;
   statsSnapshot: {
+    questionCount: number;
     participantCount: number;
     averageScore: number;
     averageScorePercent: number;
@@ -176,9 +210,10 @@ export interface CleanedDoubtResult {
   cleanedDoubt: string;
   englishVersion: string;
   language: string;
+  concept: string;
+  topicTag: string;
   redactedSomething: boolean;
   unsure: boolean;
-  topicTag: string;
 }
 
 export interface ComparisonChartPoint {

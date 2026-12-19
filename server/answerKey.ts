@@ -15,7 +15,7 @@ export const answerKeyEntrySchema = z.object({
 
 export type ServerAnswerKeyEntry = z.infer<typeof answerKeyEntrySchema>;
 
-const answerKeyListSchema = z.array(answerKeyEntrySchema).min(1).max(5);
+const answerKeyListSchema = z.array(answerKeyEntrySchema).min(1).max(10);
 
 let ephemeralFallbackKey: Buffer | null = null;
 

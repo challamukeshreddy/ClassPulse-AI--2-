@@ -4,6 +4,7 @@ import {
   cleanedDoubtResponseSchema,
   compareVerdictResponseSchema,
   generatedQuizResponseSchema,
+  groupDoubtsResponseSchema,
 } from './validation.ts';
 import type { z } from 'zod';
 
@@ -18,10 +19,11 @@ import type { z } from 'zod';
  * are not retained server-side.
  *
  * Functions:
- * 1. generateQuiz(subject, topic, learningMaterial, isFollowUp, previousConcepts)
+ * 1. generateQuiz(subject, topic, questionCount, learningMaterial, isFollowUp, previousConcepts)
  * 2. cleanDoubt(rawDoubt, topic)
- * 3. analyzeSession(stats, doubts, topic, subject)
- * 4. compareSessionResults(topic, parentStats, followUpStats)
+ * 3. groupDoubts(cleanedDoubts, topic)
+ * 4. analyzeSession(stats, doubts, groupedDoubts, topic, subject)
+ * 5. compareSessionResults(topic, parentStats, followUpStats)
  */
 
 const GEMINI_MODEL = 'gemini-helium';
@@ -53,9 +55,7 @@ function mapGeminiError(error: unknown, fallbackLabel: string): Error {
     );
   }
   if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
-    return new Error(
-      'Gemini API rate limit reached. Please wait a moment and try again.'
-    );
+    return new Error('Gemini API rate limit reached. Please wait a moment and try again.');
   }
   if (msg.includes('timed out')) {
     return new Error(`${fallbackLabel} timed out. Please retry.`);
@@ -112,7 +112,9 @@ async function runStructuredInteraction<T>(params: {
 
     const checked = params.validator.safeParse(parsed);
     if (!checked.success) {
-      throw new Error(`Model response failed schema validation: ${checked.error.issues[0]?.message || 'invalid shape'}`);
+      throw new Error(
+        `Model response failed schema validation: ${checked.error.issues[0]?.message || 'invalid shape'}`
+      );
     }
 
     return checked.data;
@@ -124,36 +126,38 @@ async function runStructuredInteraction<T>(params: {
 }
 
 /**
- * Function 1: Generate 5 topic-specific MCQs with explanations, concept tags, and difficulty.
+ * Function 1: Generate N (1-10) topic-specific MCQs with explanations, concept tags, and difficulty.
  */
 export async function generateQuiz(input: {
   subject: string;
   topic: string;
+  questionCount: number;
   learningMaterial?: string;
   isFollowUp?: boolean;
   previousConcepts?: string[];
 }) {
+  const count = Math.min(10, Math.max(1, Math.round(input.questionCount || 5)));
+
   const followUpNote = input.isFollowUp
-    ? `This is a FOLLOW-UP Learning Recovery quiz to measure whether understanding improved after revision. Write 5 fresh, conceptually parallel questions covering these key concepts: ${(input.previousConcepts || []).join(', ') || input.topic}. Do not repeat identical wording from an earlier quiz.`
+    ? `This is a FOLLOW-UP Learning Recovery quiz to measure whether understanding improved after revision. Write exactly ${count} fresh, conceptually parallel questions covering these key concepts: ${(input.previousConcepts || []).join(', ') || input.topic}. Do not repeat identical wording from an earlier quiz.`
     : 'Progress gently from foundational understanding (easy) to deeper conceptual reasoning (medium/hard).';
 
   const materialNote = input.learningMaterial?.trim()
     ? `\nTeacher's optional notes/material:\n${input.learningMaterial.trim().slice(0, 4000)}`
     : '';
 
-  return runStructuredInteraction({
+  const result = await runStructuredInteraction({
     label: 'Quiz generation',
-    systemInstruction:
-      'You are an experienced educator designing crisp diagnostic multiple-choice questions for a live classroom quiz. Produce exactly 5 unambiguous MCQs with exactly 4 distinct options each, one clearly correct answer (0-based correctAnswerIndex), a concise 1-2 sentence explanation, a short conceptTag (2-3 words, e.g., "Base Case", "Call Stack"), and difficulty ("easy", "medium", or "hard"). Output strictly valid JSON matching the schema.',
-    input: `Subject: ${input.subject}\nTopic: ${input.topic}\n${followUpNote}${materialNote}`,
+    systemInstruction: `You are an experienced educator designing crisp diagnostic multiple-choice questions for a live classroom quiz. Produce exactly ${count} unambiguous MCQs with exactly 4 distinct options each, one clearly correct answer (0-based correctAnswerIndex), a concise 1-2 sentence explanation, a short conceptTag (2-3 words, e.g., "Base Case", "Call Stack"), and difficulty ("easy", "medium", or "hard"). Output strictly valid JSON matching the schema.`,
+    input: `Subject: ${input.subject}\nTopic: ${input.topic}\nNumber of questions: ${count}\n${followUpNote}${materialNote}`,
     validator: generatedQuizResponseSchema,
     schema: {
       type: 'object',
       properties: {
         questions: {
           type: 'array',
-          minItems: 5,
-          maxItems: 5,
+          minItems: count,
+          maxItems: count,
           items: {
             type: 'object',
             properties: {
@@ -176,6 +180,12 @@ export async function generateQuiz(input: {
       required: ['questions'],
     },
   });
+
+  if (result.questions.length !== count) {
+    throw new Error(`Quiz generation returned ${result.questions.length} questions instead of ${count}. Please retry.`);
+  }
+
+  return result;
 }
 
 /**
@@ -183,7 +193,7 @@ export async function generateQuiz(input: {
  * Raw doubts are NEVER persisted to Firestore.
  */
 export async function cleanDoubt(input: { rawDoubt: string; topic: string }) {
-  return runStructuredInteraction({
+  const result = await runStructuredInteraction({
     label: 'Doubt privacy cleanup',
     systemInstruction: [
       'You are a privacy-first bilingual classroom doubt cleaner supporting English, Telugu, and mixed Telugu-English (Tenglish/Tanglish).',
@@ -194,7 +204,7 @@ export async function cleanDoubt(input: { rawDoubt: string; topic: string }) {
       '4. Rewrite vague wording into a clear, respectful academic question WITHOUT changing the student’s intended meaning.',
       '5. Preserve the original language in cleanedDoubt (for Telugu script keep Telugu; for mixed keep natural mixed wording; for English keep English).',
       '6. Provide an accurate englishVersion translation.',
-      '7. Assign a short 2-3 word topicTag suitable for grouping similar doubts (e.g. "Base Case", "Call Stack", "Stack Overflow", "Time Complexity", "Tail Recursion").',
+      '7. Assign a short 2-3 word concept name suitable for grouping similar doubts (e.g. "Base Case", "Call Stack", "Stack Overflow", "Time Complexity", "Tail Recursion").',
       '8. If the doubt is ambiguous, incomplete, or you are unsure of the intended meaning, set unsure to true rather than inventing meaning.',
       'Return strictly valid JSON matching the schema.',
     ].join('\n'),
@@ -208,21 +218,97 @@ export async function cleanDoubt(input: { rawDoubt: string; topic: string }) {
         language: { type: 'string' },
         redactedSomething: { type: 'boolean' },
         unsure: { type: 'boolean' },
-        topicTag: { type: 'string' },
+        concept: { type: 'string' },
       },
-      required: ['cleanedDoubt', 'englishVersion', 'language', 'redactedSomething', 'unsure', 'topicTag'],
+      required: ['cleanedDoubt', 'englishVersion', 'language', 'redactedSomething', 'unsure', 'concept'],
     },
   });
+
+  // Mirror concept into topicTag for backwards compatibility with existing analytics and Firestore rules
+  return {
+    ...result,
+    topicTag: result.concept,
+  };
 }
 
 /**
- * Function 3: Interpret app-calculated statistics and privacy-filtered doubts
- * into a structured teacher insight report.
+ * Function 3: Semantically group privacy-cleaned doubts into confusion clusters.
+ * Ranked highest doubtCount to lowest; ambiguous entries placed in "Other / Needs Review".
+ * Privacy Guard (< 3 doubt submissions) is enforced in server.ts before returning/saving.
+ */
+export async function groupDoubts(input: {
+  topic: string;
+  doubts: { englishVersion: string; language?: string; concept?: string }[];
+}) {
+  const result = await runStructuredInteraction({
+    label: 'Semantic doubt grouping',
+    systemInstruction: [
+      'You are an academic analyst grouping anonymous, privacy-cleaned student doubts by underlying conceptual confusion.',
+      'STRICT RULES:',
+      '- Group similar doubts semantically even when phrased differently.',
+      '- Count EVERY provided doubt in exactly one cluster so the sum of doubtCount equals the exact total number of input doubts.',
+      '- Never invent or fabricate doubts that were not provided in the input.',
+      '- Rank clusters from highest doubtCount to lowest.',
+      '- For each cluster, pick up to 2 short representativeDoubts copied verbatim from the provided englishVersion values.',
+      '- Write a concise misconception (what students likely misunderstand) and confusionReason (why this concept trips learners up). Use grounded language like "doubts suggest" rather than claiming certainty.',
+      '- Place vague, off-topic, or ambiguous doubts into a cluster titled exactly "Other / Needs Review".',
+      'Return strictly valid JSON matching the schema.',
+    ].join('\n'),
+    input: JSON.stringify(
+      {
+        topic: input.topic,
+        totalDoubts: input.doubts.length,
+        doubts: input.doubts.map((d, idx) => ({
+          id: idx + 1,
+          text: d.englishVersion,
+          conceptHint: d.concept || '',
+        })),
+      },
+      null,
+      2
+    ),
+    validator: groupDoubtsResponseSchema,
+    schema: {
+      type: 'object',
+      properties: {
+        clusters: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              topic: { type: 'string' },
+              doubtCount: { type: 'integer', minimum: 1 },
+              representativeDoubts: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 2,
+                items: { type: 'string' },
+              },
+              misconception: { type: 'string' },
+              confusionReason: { type: 'string' },
+            },
+            required: ['topic', 'doubtCount', 'representativeDoubts', 'misconception', 'confusionReason'],
+          },
+        },
+      },
+      required: ['clusters'],
+    },
+  });
+
+  // Sort deterministically highest to lowest
+  const sorted = [...result.clusters].sort((a, b) => b.doubtCount - a.doubtCount);
+  return { clusters: sorted };
+}
+
+/**
+ * Function 4: Interpret app-calculated statistics, grouped doubt clusters, and privacy-filtered doubts
+ * into a concise 5-minute AI teacher report.
  */
 export async function analyzeSession(input: {
   topic: string;
   subject?: string;
   stats: {
+    questionCount?: number;
     participantCount: number;
     averageScore: number;
     averageScorePercent: number;
@@ -246,62 +332,91 @@ export async function analyzeSession(input: {
     topicTag: string;
     upvoteCount: number;
   }[];
+  groupedDoubts?: {
+    topic: string;
+    doubtCount: number;
+    representativeDoubts: string[];
+    misconception: string;
+    confusionReason: string;
+  }[];
 }) {
   return runStructuredInteraction({
     label: 'AI teacher report',
     systemInstruction: [
-      'You are a thoughtful instructional coach interpreting classroom quiz statistics and privacy-filtered student doubts.',
+      'You are a thoughtful instructional coach interpreting classroom quiz statistics and privacy-filtered anonymous doubt submissions into a concise report a teacher can scan in under 5 minutes.',
       'CRITICAL ACCURACY RULES:',
       '- Never recalculate, alter, or invent quiz numbers. Reference only the exact calculated statistics provided in the input.',
-      '- Do not present assumptions as verified facts; use grounded phrases like "responses suggest" or "doubts point to".',
-      '- Only cite sampleDoubts verbatim from the privacy-approved doubts provided. Suppressed small clusters (< 3 doubts) are intentionally excluded.',
-      '- Produce a crisp twoMinuteBrief first (2-4 sentences a teacher can read in 30 seconds before speaking to the class).',
-      '- Group topTopics (up to 4) with topic, studentCount (count of matching provided doubts), sampleDoubts (up to 2 short strings), and misconception.',
-      '- List weakConcepts (concise phrases tied to low-accuracy questions).',
-      '- Give a practical revisionPlan (3-4 timed steps totaling ~10-15 minutes) with duration, activity, and objective.',
-      '- Give one actionable nextClassSuggestion.',
+      '- Treat doubt counts strictly as anonymous "doubt submissions" — NEVER claim they represent unique students.',
+      '- Do not present assumptions as verified facts; use grounded phrases like "responses suggest" or "doubt submissions point to".',
+      '- Only cite sampleDoubts verbatim from the privacy-approved doubts/clusters provided. Suppressed small clusters (< 3 doubts) are intentionally excluded.',
+      '- twoMinuteBrief: crisp 2-4 sentences summarizing what the class understood and what to revisit first.',
+      '- topConfusingTopics (up to 4): topic, doubtCount (count of matching doubt submissions), sampleDoubts (up to 2), misconception, and suggestion (one concrete way to clarify it).',
+      '- weakQuizConcepts: list the weakest concepts from questionStats with exact correctPercentage from input and a brief explanation of why students may miss it.',
+      '- overallClassUnderstanding: 1-2 grounded sentences interpreting the class accuracy level and confidence signals.',
+      '- revisionPlan: 3-4 timed steps totaling ~10-15 minutes, each with duration, topic, and teachingActivity.',
+      '- nextClassSuggestion: one practical recommendation for the start of the next class.',
     ].join('\n'),
     input: JSON.stringify(input, null, 2),
     validator: aiReportResponseSchema,
     schema: {
       type: 'object',
       properties: {
-        topTopics: {
+        twoMinuteBrief: { type: 'string' },
+        topConfusingTopics: {
           type: 'array',
           items: {
             type: 'object',
             properties: {
               topic: { type: 'string' },
-              studentCount: { type: 'integer' },
-              sampleDoubts: { type: 'array', items: { type: 'string' } },
+              doubtCount: { type: 'integer', minimum: 0 },
+              sampleDoubts: { type: 'array', items: { type: 'string' }, maxItems: 2 },
               misconception: { type: 'string' },
+              suggestion: { type: 'string' },
             },
-            required: ['topic', 'studentCount', 'sampleDoubts', 'misconception'],
+            required: ['topic', 'doubtCount', 'sampleDoubts', 'misconception', 'suggestion'],
           },
         },
-        weakConcepts: { type: 'array', items: { type: 'string' } },
+        weakQuizConcepts: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              concept: { type: 'string' },
+              correctPercentage: { type: 'number', minimum: 0, maximum: 100 },
+              explanation: { type: 'string' },
+            },
+            required: ['concept', 'correctPercentage', 'explanation'],
+          },
+        },
+        overallClassUnderstanding: { type: 'string' },
         revisionPlan: {
           type: 'array',
           items: {
             type: 'object',
             properties: {
               duration: { type: 'string' },
-              activity: { type: 'string' },
-              objective: { type: 'string' },
+              topic: { type: 'string' },
+              teachingActivity: { type: 'string' },
             },
-            required: ['duration', 'activity', 'objective'],
+            required: ['duration', 'topic', 'teachingActivity'],
           },
         },
-        twoMinuteBrief: { type: 'string' },
         nextClassSuggestion: { type: 'string' },
       },
-      required: ['topTopics', 'weakConcepts', 'revisionPlan', 'twoMinuteBrief', 'nextClassSuggestion'],
+      required: [
+        'twoMinuteBrief',
+        'topConfusingTopics',
+        'weakQuizConcepts',
+        'overallClassUnderstanding',
+        'revisionPlan',
+        'nextClassSuggestion',
+      ],
     },
   });
 }
 
 /**
- * Function 4: Generate a concise Learning Recovery Loop verdict comparing Class 1 vs Class 2.
+ * Function 5: Generate a concise Learning Recovery Loop verdict comparing Class 1 vs Class 2.
  */
 export async function compareSessionResults(input: {
   topic: string;
