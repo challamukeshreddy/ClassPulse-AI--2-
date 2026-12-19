@@ -612,7 +612,7 @@ async function startServer() {
     }
   });
 
-  // --- Gemini Call 3: Semantic doubt grouping with server-side Privacy Guard (< 3 suppressed) ---
+  // --- Gemini Call 3: Semantic doubt grouping (all clusters visible to teacher; < 3 marked teacher-only) ---
   app.post('/api/ai/group-doubts', requireTeacherAuth, async (req, res) => {
     const parsed = groupDoubtsRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -621,14 +621,17 @@ async function startServer() {
     }
     try {
       const grouped = await groupDoubts(parsed.data);
-      const visibleClusters = grouped.clusters
-        .filter((c) => c.doubtCount >= 3)
+      const allClusters = grouped.clusters
+        .map((c) => ({
+          ...c,
+          suppressed: c.doubtCount < 3,
+        }))
         .sort((a, b) => b.doubtCount - a.doubtCount);
-      const suppressed = grouped.clusters.filter((c) => c.doubtCount < 3);
+      const suppressed = allClusters.filter((c) => c.doubtCount < 3);
       const suppressedDoubtCount = suppressed.reduce((sum, c) => sum + c.doubtCount, 0);
 
       res.json({
-        clusters: visibleClusters,
+        clusters: allClusters,
         suppressedClusterCount: suppressed.length,
         suppressedDoubtCount,
         totalDoubtsAnalyzed: parsed.data.doubts.length,

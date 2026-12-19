@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { QRCodeSVG } from 'qrcode.react';
 import {
@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   Clock,
   Sparkles,
+  MessageSquare,
 } from 'lucide-react';
 import {
   createSessionDoc,
@@ -102,6 +103,10 @@ export function TeacherPage() {
   const [attempts, setAttempts] = useState<QuizAttemptDoc[]>([]);
   const [responses, setResponses] = useState<QuizResponseDoc[]>([]);
   const [doubts, setDoubts] = useState<DoubtDoc[]>([]);
+  const [doubtsLoading, setDoubtsLoading] = useState(false);
+  const [doubtsError, setDoubtsError] = useState<string | null>(null);
+  const doubtArrivalSeqRef = useRef<Map<string, number>>(new Map());
+  const nextArrivalSeqRef = useRef(1);
   const [publicAppUrl, setPublicAppUrl] = useState<string | null>(null);
   const [doubtClustersDoc, setDoubtClustersDoc] = useState<DoubtClustersDoc | null>(null);
   const [groupingDoubts, setGroupingDoubts] = useState(false);
@@ -197,6 +202,36 @@ export function TeacherPage() {
     () => summarizeParticipation(attempts, responses, nowMs),
     [attempts, responses, nowMs]
   );
+
+  // Lookup helpers so every individual teacher doubt shows its group count & AI note when available
+  const topicClusterById = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof stats>['allClusters'][number]>();
+    for (const c of stats?.allClusters ?? []) {
+      map.set(c.clusterId, c);
+    }
+    return map;
+  }, [stats]);
+
+  const aiInsightByTopic = useMemo(() => {
+    const map = new Map<string, { misconception: string; confusionReason: string; doubtCount: number }>();
+    for (const c of doubtClustersDoc?.clusters ?? []) {
+      map.set(c.topic.trim().toLowerCase(), {
+        misconception: c.misconception,
+        confusionReason: c.confusionReason,
+        doubtCount: c.doubtCount,
+      });
+    }
+    return map;
+  }, [doubtClustersDoc]);
+
+  const sortedTeacherDoubts = useMemo(() => {
+    const seqMap = doubtArrivalSeqRef.current;
+    return doubts.slice().sort((a, b) => {
+      const timeCmp = b.createdAt.localeCompare(a.createdAt);
+      if (timeCmp !== 0) return timeCmp;
+      return (seqMap.get(b.id) ?? 0) - (seqMap.get(a.id) ?? 0);
+    });
+  }, [doubts]);
 
   const joinInfo = useMemo(() => {
     if (!selectedSession) return { url: '', origin: '', isPreviewOnly: false };
@@ -298,8 +333,15 @@ export function TeacherPage() {
       setAttempts([]);
       setResponses([]);
       setDoubts([]);
+      setDoubtsLoading(false);
+      setDoubtsError(null);
       return;
     }
+
+    setDoubtsLoading(true);
+    setDoubtsError(null);
+    doubtArrivalSeqRef.current = new Map();
+    nextArrivalSeqRef.current = 1;
 
     const unsubAttempts = subscribeSessionAttempts(selectedSession.id, setAttempts, () => {
       // Keep dashboard functional if attempts listener reconnects
@@ -307,8 +349,23 @@ export function TeacherPage() {
     const unsubResp = subscribeSessionResponses(selectedSession.id, setResponses, (err) =>
       setActionBanner({ kind: 'error', text: err.message })
     );
-    const unsubDoubts = subscribeSessionDoubts(selectedSession.id, setDoubts, (err) =>
-      setActionBanner({ kind: 'error', text: err.message })
+    const unsubDoubts = subscribeSessionDoubts(
+      selectedSession.id,
+      (list) => {
+        const seqMap = doubtArrivalSeqRef.current;
+        for (const d of list) {
+          if (!seqMap.has(d.id)) {
+            seqMap.set(d.id, nextArrivalSeqRef.current++);
+          }
+        }
+        setDoubts(list);
+        setDoubtsLoading(false);
+        setDoubtsError(null);
+      },
+      (err) => {
+        setDoubtsLoading(false);
+        setDoubtsError(err.message || 'Unable to load student doubts in real time.');
+      }
     );
 
     setReportDoc(null);
@@ -1374,7 +1431,7 @@ export function TeacherPage() {
                   {stats.totalDoubts}
                 </p>
                 <p className="text-xs text-slate-500 mt-1 tabular-nums">
-                  {stats.redactedDoubtCount} redacted · {stats.visibleClusters.length} visible topics
+                  {stats.allClusters.length} topic{stats.allClusters.length === 1 ? '' : 's'} · {stats.redactedDoubtCount} redacted
                 </p>
               </div>
             </div>
@@ -1385,7 +1442,119 @@ export function TeacherPage() {
             {/* Visible Privacy Guard Panel */}
             <PrivacyGuardPanel stats={stats} />
 
-            {/* Semantic Gemini Doubt Clusters + Privacy Guard */}
+            {/* Real-time individual student doubts (EVERY doubt visible immediately, newest first) */}
+            <section
+              aria-label="Live submitted doubts"
+              className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-50 text-[#3152E0] flex items-center justify-center shrink-0">
+                    <MessageSquare className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-slate-900">
+                      Live submitted doubts
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Every anonymous doubt appears here immediately (newest first). Groups under 3 stay hidden from other students.
+                    </p>
+                  </div>
+                </div>
+                <span className="font-mono tabular-nums text-xs font-semibold text-[#3152E0] bg-indigo-50 border border-indigo-100 rounded-lg px-2.5 py-1 whitespace-nowrap">
+                  {doubts.length} {doubts.length === 1 ? 'doubt' : 'doubts'}
+                </span>
+              </div>
+
+              {doubtsError && (
+                <div
+                  role="alert"
+                  className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-xs text-rose-800 flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{doubtsError}</span>
+                </div>
+              )}
+
+              {doubtsLoading ? (
+                <div className="py-8 flex items-center justify-center gap-2 text-sm text-slate-500">
+                  <RefreshCw className="w-4 h-4 animate-spin text-[#3152E0]" />
+                  Loading live doubts…
+                </div>
+              ) : sortedTeacherDoubts.length === 0 ? (
+                <p className="text-sm text-slate-500 py-6 text-center">
+                  No doubts submitted for this session yet. New questions will appear here automatically.
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100 border-t border-slate-100">
+                  {sortedTeacherDoubts.map((d) => {
+                    const topic = d.concept || d.topicTag || 'General';
+                    const cluster = topicClusterById.get(d.clusterId);
+                    const similarCount = cluster?.count ?? 1;
+                    const isTeacherOnly = similarCount < 3;
+                    const showTranslation =
+                      d.englishVersion.trim().toLowerCase() !== d.cleanedDoubt.trim().toLowerCase();
+                    const topicKey = topic.trim().toLowerCase();
+                    const aiMatch =
+                      aiInsightByTopic.get(topicKey) ||
+                      Array.from(aiInsightByTopic.entries()).find(
+                        ([key]) => key.includes(topicKey) || topicKey.includes(key)
+                      )?.[1];
+
+                    return (
+                      <li key={d.id} className="py-4 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-slate-800">{topic}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{d.language || 'English'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatCoarseTime(d.createdAt)}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono tabular-nums text-[11px] font-medium text-slate-600 bg-slate-100 rounded-md px-2 py-0.5 whitespace-nowrap">
+                              {similarCount} similar
+                            </span>
+                            {isTeacherOnly && (
+                              <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2 py-0.5 whitespace-nowrap">
+                                Teacher only
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="text-sm font-medium text-slate-900 leading-relaxed">
+                          {d.cleanedDoubt}
+                        </p>
+                        {showTranslation && (
+                          <p className="text-xs text-slate-600 leading-relaxed">
+                            English: {d.englishVersion}
+                          </p>
+                        )}
+                        {d.unsure && (
+                          <p className="text-[11px] text-amber-800">
+                            Flagged as slightly ambiguous during automated cleanup.
+                          </p>
+                        )}
+                        {aiMatch && (
+                          <div className="rounded-lg bg-indigo-50/50 border border-indigo-100 px-3 py-2 text-xs text-slate-700 leading-relaxed space-y-0.5">
+                            <p>
+                              <strong className="font-semibold text-[#3152E0]">AI insight: </strong>
+                              {aiMatch.misconception}
+                            </p>
+                            {aiMatch.confusionReason && (
+                              <p className="text-slate-600">{aiMatch.confusionReason}</p>
+                            )}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+
+            {/* Semantic Gemini Doubt Clusters + Topic Groups (all groups >= 1 visible to teacher) */}
             <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
@@ -1393,13 +1562,13 @@ export function TeacherPage() {
                     Grouped doubt themes
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Only groups with 3 or more doubt submissions are shown. Counts represent anonymous submissions, not unique students.
+                    All grouped topics are shown to the teacher, including single submissions. Only groups with 3+ similar doubts appear on the student feed.
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
                   <span className="inline-flex items-center gap-1.5 text-xs text-teal-700 font-medium">
                     <ShieldCheck className="w-4 h-4" />
-                    Privacy threshold: ≥ 3
+                    Peer feed threshold: ≥ 3
                   </span>
                   <button
                     type="button"
@@ -1445,56 +1614,55 @@ export function TeacherPage() {
                     </span>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {doubtClustersDoc.clusters
-                      .filter((c) => c.doubtCount >= 3)
-                      .map((c, idx) => (
-                        <article
-                          key={`${c.topic}-${idx}`}
-                          className="border border-indigo-100 bg-indigo-50/30 rounded-xl p-4 space-y-2.5"
-                        >
-                          <div className="flex items-baseline justify-between gap-2">
-                            <h3 className="font-display text-sm font-bold text-slate-900">
-                              {c.topic}
-                            </h3>
-                            <span className="font-mono tabular-nums text-xs font-semibold text-[#3152E0] whitespace-nowrap">
-                              {c.doubtCount} doubt submissions
-                            </span>
+                    {doubtClustersDoc.clusters.map((c, idx) => (
+                      <article
+                        key={`${c.topic}-${idx}`}
+                        className="border border-indigo-100 bg-indigo-50/30 rounded-xl p-4 space-y-2.5"
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <h3 className="font-display text-sm font-bold text-slate-900">
+                            {c.topic}
+                          </h3>
+                          <span className="font-mono tabular-nums text-xs font-semibold text-[#3152E0] whitespace-nowrap">
+                            {c.doubtCount} {c.doubtCount === 1 ? 'submission' : 'submissions'}
+                            {c.doubtCount < 3 ? ' · Teacher only' : ''}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-800 leading-relaxed">
+                          <strong className="font-semibold">Misconception: </strong>
+                          {c.misconception}
+                        </p>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          <strong className="font-semibold text-slate-700">Why it’s confusing: </strong>
+                          {c.confusionReason}
+                        </p>
+                        {c.representativeDoubts.length > 0 && (
+                          <div className="pt-2 border-t border-indigo-100 space-y-1">
+                            {c.representativeDoubts.slice(0, 2).map((rep, rIdx) => (
+                              <p key={rIdx} className="text-xs text-slate-600 italic">
+                                “{rep}”
+                              </p>
+                            ))}
                           </div>
-                          <p className="text-xs text-slate-800 leading-relaxed">
-                            <strong className="font-semibold">Misconception: </strong>
-                            {c.misconception}
-                          </p>
-                          <p className="text-xs text-slate-600 leading-relaxed">
-                            <strong className="font-semibold text-slate-700">Why it’s confusing: </strong>
-                            {c.confusionReason}
-                          </p>
-                          {c.representativeDoubts.length > 0 && (
-                            <div className="pt-2 border-t border-indigo-100 space-y-1">
-                              {c.representativeDoubts.slice(0, 2).map((rep, rIdx) => (
-                                <p key={rIdx} className="text-xs text-slate-600 italic">
-                                  “{rep}”
-                                </p>
-                              ))}
-                            </div>
-                          )}
-                        </article>
-                      ))}
+                        )}
+                      </article>
+                    ))}
                   </div>
                   {doubtClustersDoc.suppressedClusterCount > 0 && (
                     <p className="text-xs text-slate-500">
-                      {doubtClustersDoc.suppressedClusterCount} small semantic cluster{doubtClustersDoc.suppressedClusterCount === 1 ? '' : 's'} ({doubtClustersDoc.suppressedDoubtCount} doubt submissions) suppressed by Privacy Guard (&lt; 3 threshold).
+                      {doubtClustersDoc.suppressedClusterCount} small semantic cluster{doubtClustersDoc.suppressedClusterCount === 1 ? '' : 's'} ({doubtClustersDoc.suppressedDoubtCount} doubt submission{doubtClustersDoc.suppressedDoubtCount === 1 ? '' : 's'}) marked teacher-only (hidden from student peer feed).
                     </p>
                   )}
                 </div>
               )}
 
-              {stats.visibleClusters.length === 0 ? (
+              {stats.allClusters.length === 0 ? (
                 <p className="text-sm text-slate-500 py-6 text-center">
-                  No doubt topic has reached 3 submissions yet.
+                  No doubt topics yet. They will appear automatically once a student submits a doubt.
                 </p>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {stats.visibleClusters.map((cluster) => (
+                  {stats.allClusters.map((cluster) => (
                     <article
                       key={cluster.clusterId}
                       className="border border-slate-200 rounded-xl p-4 space-y-3"
@@ -1504,7 +1672,8 @@ export function TeacherPage() {
                           {cluster.topicTag}
                         </h3>
                         <span className="font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
-                          {cluster.count} submissions · {cluster.totalUpvotes} upvotes
+                          {cluster.count} {cluster.count === 1 ? 'submission' : 'submissions'} · {cluster.totalUpvotes} {cluster.totalUpvotes === 1 ? 'upvote' : 'upvotes'}
+                          {cluster.count < 3 ? ' · Teacher only' : ''}
                         </span>
                       </div>
                       <p className="text-xs text-slate-500">
@@ -1527,7 +1696,7 @@ export function TeacherPage() {
 
               {stats.suppressedClustersCount > 0 && (
                 <p className="text-xs text-slate-500 pt-2 border-t border-slate-100">
-                  {stats.suppressedClustersCount} small topic cluster{stats.suppressedClustersCount === 1 ? '' : 's'} ({stats.suppressedDoubtsCount} doubt submission{stats.suppressedDoubtsCount === 1 ? '' : 's'}) intentionally suppressed to protect student privacy.
+                  {stats.suppressedClustersCount} small topic group{stats.suppressedClustersCount === 1 ? '' : 's'} ({stats.suppressedDoubtsCount} doubt submission{stats.suppressedDoubtsCount === 1 ? '' : 's'}) shown only to the teacher and hidden from other students&apos; feeds.
                 </p>
               )}
             </section>

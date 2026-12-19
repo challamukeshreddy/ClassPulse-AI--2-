@@ -45,12 +45,12 @@ export function PrivacyGuardPanel({ stats, compact = false }: PrivacyGuardPanelP
         </div>
 
         <div className="border-t border-slate-100 pt-3">
-          <p className="text-xs text-slate-500 mb-1">Hidden clusters (&lt;3)</p>
+          <p className="text-xs text-slate-500 mb-1">Teacher-only (&lt;3)</p>
           <p className="font-mono tabular-nums text-2xl font-semibold text-slate-900">
             {suppressedClusters}
           </p>
           <p className="text-xs text-slate-500 mt-0.5">
-            {suppressedDoubts} doubt{suppressedDoubts === 1 ? '' : 's'} suppressed
+            {suppressedDoubts} doubt{suppressedDoubts === 1 ? '' : 's'} private to teacher
           </p>
         </div>
 
@@ -75,7 +75,7 @@ export function PrivacyGuardPanel({ stats, compact = false }: PrivacyGuardPanelP
           </div>
           <div className="flex items-start gap-2">
             <EyeOff className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
-            <span>Clusters under 3 doubts and their sample questions are hidden from teachers and AI reports.</span>
+            <span>Groups under 3 similar doubts stay visible only to the teacher and are hidden from other students&apos; feeds.</span>
           </div>
           <div className="flex items-start gap-2">
             <Clock className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />

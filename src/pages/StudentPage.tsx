@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   CheckCircle2,
@@ -37,6 +37,7 @@ import {
 import {
   formatCoarseTime,
   formatDoubtCountdown,
+  groupDoubtsWithPrivacy,
   isDoubtPortalOpen,
 } from '../utils/analytics';
 import type { ConfidenceRating, DoubtDoc, SessionDoc } from '../types/classpulse';
@@ -107,6 +108,18 @@ export function StudentPage() {
   const [doubts, setDoubts] = useState<DoubtDoc[]>([]);
   const [votedIds, setVotedIds] = useState<Set<string>>(new Set());
   const [upvotingId, setUpvotingId] = useState<string | null>(null);
+  const pendingDoubtIdRef = useRef<string | null>(null);
+
+  const peerFeedSummary = useMemo(() => {
+    const grouped = groupDoubtsWithPrivacy(doubts, 3);
+    const publicDoubts = grouped.visibleClusters
+      .flatMap((c) => c.sampleDoubts)
+      .sort((a, b) => b.upvoteCount - a.upvoteCount || b.createdAt.localeCompare(a.createdAt));
+    return {
+      publicDoubts,
+      privateDoubtCount: grouped.suppressedDoubtsCount,
+    };
+  }, [doubts]);
 
   useEffect(() => {
     let active = true;
@@ -310,23 +323,35 @@ export function StudentPage() {
     setDoubtSuccessNotice(null);
 
     try {
+      // Generate one stable doc ID per draft so network retries never create duplicate doubts
+      if (!pendingDoubtIdRef.current) {
+        const bytes = new Uint8Array(6);
+        crypto.getRandomValues(bytes);
+        const hex = Array.from(bytes)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+        pendingDoubtIdRef.current = `dbt-${hex}`;
+      }
       // Raw doubt is NEVER saved to Firestore — cleaned server-side first!
       const cleaned = await cleanDoubtApi({ rawDoubt: raw, topic: session.topic });
       await submitCleanedDoubt({
         sessionId: session.id,
         cleaned,
         isDemo: session.isDemo,
+        idempotencyId: pendingDoubtIdRef.current,
       });
 
+      pendingDoubtIdRef.current = null;
       setDoubtText('');
       setDoubtCooldownLeft(DOUBT_COOLDOWN_SECONDS);
-      const parts = [`Shared anonymously (${cleaned.language}).`];
+      const parts = [`Shared anonymously with your teacher (${cleaned.language}).`];
       if (cleaned.redactedSomething) {
         parts.push('Identifying details were removed before saving.');
       }
       if (cleaned.unsure) {
         parts.push('The phrasing seemed slightly ambiguous, so your teacher sees an uncertainty flag.');
       }
+      parts.push('It appears on the shared class feed once 3+ similar doubts are submitted.');
       setDoubtSuccessNotice(parts.join(' '));
     } catch (err) {
       setDoubtError(
@@ -810,7 +835,10 @@ export function StudentPage() {
                   <textarea
                     aria-label="Ask your doubt anonymously"
                     value={doubtText}
-                    onChange={(e) => setDoubtText(e.target.value)}
+                    onChange={(e) => {
+                      setDoubtText(e.target.value);
+                      pendingDoubtIdRef.current = null;
+                    }}
                     placeholder="Example: Recursion lo base case miss aithe enduku error vastundi?"
                     rows={3}
                     maxLength={1200}
@@ -868,23 +896,31 @@ export function StudentPage() {
               )}
             </section>
 
-            {/* Student Doubt Feed with Upvotes */}
+            {/* Student Doubt Feed with Upvotes (only groups >= 3 exposed to peers) */}
             <section className="space-y-3" aria-label="Classroom doubt feed">
               <div className="flex items-baseline justify-between px-1">
                 <h2 className="font-display text-base font-bold text-slate-900">
                   Class doubt feed
                 </h2>
                 <span className="font-mono tabular-nums text-xs text-slate-500">
-                  {doubts.length} doubts
+                  {peerFeedSummary.publicDoubts.length} shared
                 </span>
               </div>
 
-              {doubts.length === 0 ? (
+              {peerFeedSummary.privateDoubtCount > 0 && (
+                <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5">
+                  {peerFeedSummary.privateDoubtCount} submitted doubt{peerFeedSummary.privateDoubtCount === 1 ? ' is' : 's are'} visible only to your teacher until a topic reaches 3+ similar submissions.
+                </p>
+              )}
+
+              {peerFeedSummary.publicDoubts.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">
-                  No doubts yet. Be the first to ask anonymously above.
+                  {peerFeedSummary.privateDoubtCount > 0
+                    ? 'Submitted doubts are visible to your teacher. Topics appear here once 3+ students ask similar doubts.'
+                    : 'No doubts yet. Be the first to ask anonymously above.'}
                 </div>
               ) : (
-                doubts.map((doubt) => {
+                peerFeedSummary.publicDoubts.map((doubt) => {
                   const hasVoted = votedIds.has(doubt.id);
                   const showTranslation =
                     doubt.englishVersion.trim().toLowerCase() !==

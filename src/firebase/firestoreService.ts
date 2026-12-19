@@ -302,8 +302,13 @@ export async function submitCleanedDoubt(params: {
   sessionId: string;
   cleaned: CleanedDoubtResult;
   isDemo: boolean;
+  idempotencyId?: string;
 }): Promise<DoubtDoc> {
-  const id = makeDocId('dbt');
+  const safeCustomId =
+    params.idempotencyId && /^dbt-[a-zA-Z0-9_-]{6,64}$/.test(params.idempotencyId)
+      ? params.idempotencyId
+      : null;
+  const id = safeCustomId || makeDocId('dbt');
   const concept = (params.cleaned.concept || params.cleaned.topicTag || 'General').trim().slice(0, 80);
   const topicTag = (params.cleaned.topicTag || concept).trim().slice(0, 80) || 'General';
   const docData: Omit<DoubtDoc, 'id'> = {
@@ -440,11 +445,14 @@ export async function saveDoubtClustersDoc(params: {
   isDemo: boolean;
 }): Promise<DoubtClustersDoc> {
   const id = `grp-${params.sessionId}`;
-  // Enforce Privacy Guard < 3 on client write as well (already enforced server-side)
-  const safeClusters = params.clusters.filter((c) => c.doubtCount >= 3);
+  // Preserve all semantic clusters for the teacher dashboard; < 3 clusters remain flagged as teacher-only
+  const normalizedClusters = params.clusters.map((c) => ({
+    ...c,
+    suppressed: c.doubtCount < 3,
+  }));
   const docData: Omit<DoubtClustersDoc, 'id'> = {
     sessionId: params.sessionId,
-    clusters: safeClusters,
+    clusters: normalizedClusters,
     suppressedClusterCount: Math.max(0, params.suppressedClusterCount),
     suppressedDoubtCount: Math.max(0, params.suppressedDoubtCount),
     totalDoubtsAnalyzed: Math.max(0, params.totalDoubtsAnalyzed),

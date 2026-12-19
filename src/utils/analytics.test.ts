@@ -151,6 +151,27 @@ test('getSafeDoubtsForReport excludes suppressed cluster doubts', () => {
   assert.ok(safe.every((d) => d.clusterId === 'base-case'));
 });
 
+test('calculateSessionStats exposes single-doubt clusters in allClusters for teacher view without exposing them in visibleClusters', () => {
+  const doubts = [
+    makeDoubt('d1', 'Base Case', 'base-case'),
+    makeDoubt('d2', 'Base Case', 'base-case'),
+    makeDoubt('d3', 'Base Case', 'base-case'),
+    makeDoubt('d4', 'Unique Hint', 'unique-hint'),
+  ];
+  const stats = calculateSessionStats(sampleQuestions, sampleResponses, doubts);
+  assert.equal(stats.visibleClusters.length, 1);
+  assert.equal(stats.visibleClusters[0].clusterId, 'base-case');
+  assert.equal(stats.allClusters.length, 2);
+  const single = stats.allClusters.find((c) => c.clusterId === 'unique-hint');
+  assert.ok(single);
+  assert.equal(single.suppressed, true);
+  assert.equal(single.count, 1);
+  assert.equal(single.sampleDoubts.length, 1);
+  assert.equal(single.sampleDoubts[0].id, 'd4');
+  assert.equal(stats.suppressedClustersCount, 1);
+  assert.equal(stats.suppressedDoubtsCount, 1);
+});
+
 test('buildRecoveryComparison calculates per-question accuracy delta', () => {
   const s1 = calculateSessionStats(sampleQuestions, sampleResponses, []);
   const improvedResponses: QuizResponseDoc[] = [

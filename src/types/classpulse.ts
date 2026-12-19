@@ -169,6 +169,7 @@ export interface SessionStats {
   redactedDoubtCount: number;
   unsureDoubtCount: number;
   languageCounts: Record<string, number>;
+  allClusters: DoubtCluster[];
   visibleClusters: DoubtCluster[];
   suppressedClustersCount: number;
   suppressedDoubtsCount: number;

@@ -17,11 +17,12 @@ interface QuizChartsProps {
 export function QuizCharts({ stats }: QuizChartsProps) {
   const hardestIdx = stats.hardestQuestion?.questionIndex ?? -1;
 
-  const clusterChartData = stats.visibleClusters.map((c) => ({
+  const clusterChartData = stats.allClusters.map((c) => ({
     name: c.topicTag.length > 18 ? `${c.topicTag.slice(0, 17)}…` : c.topicTag,
     fullName: c.topicTag,
     doubts: c.count,
     upvotes: c.totalUpvotes,
+    teacherOnly: c.count < 3,
   }));
 
   return (
@@ -156,27 +157,27 @@ export function QuizCharts({ stats }: QuizChartsProps) {
         )}
       </div>
 
-      {/* Doubt Topics Bar Chart (Privacy Guard filtered: >= 3 doubts only) */}
+      {/* Doubt Topics Bar Chart (all topics shown to teacher; < 3 marked teacher-only) */}
       <div className="bg-white border border-slate-200 rounded-2xl p-6 lg:col-span-2">
         <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
           <div>
             <h3 className="font-display text-base font-bold text-slate-900">
-              Doubt categories (3+ doubt submissions shown)
+              Doubt categories
             </h3>
             <p className="text-xs text-slate-500">
               {stats.suppressedClustersCount > 0
-                ? `${stats.suppressedClustersCount} small cluster${stats.suppressedClustersCount === 1 ? '' : 's'} (${stats.suppressedDoubtsCount} doubt submissions) hidden by Privacy Guard`
-                : 'All clusters shown meet the 3-submission privacy threshold'}
+                ? `All topics shown to teacher · ${stats.suppressedClustersCount} small group${stats.suppressedClustersCount === 1 ? '' : 's'} (${stats.suppressedDoubtsCount} ${stats.suppressedDoubtsCount === 1 ? 'doubt' : 'doubts'}) marked muted & hidden from student feeds`
+                : 'All topics meet the 3-submission threshold for student peer feeds'}
             </p>
           </div>
           <span className="font-mono tabular-nums text-xs text-slate-500">
-            {stats.totalDoubts} doubt submissions
+            {stats.totalDoubts} {stats.totalDoubts === 1 ? 'doubt submission' : 'doubt submissions'}
           </span>
         </div>
 
         {clusterChartData.length === 0 ? (
           <div className="h-44 flex items-center justify-center text-sm text-slate-500 text-center px-4">
-            No doubt topic has reached the Privacy Guard minimum of 3 submissions yet.
+            No doubt topics yet. Categories will appear here as soon as a student submits a doubt.
           </div>
         ) : (
           <div className="h-56 w-full">
@@ -210,9 +211,19 @@ export function QuizCharts({ stats }: QuizChartsProps) {
                     borderRadius: '10px',
                     fontSize: '12px',
                   }}
-                  formatter={(value: unknown) => [`${String(value)} doubts`, 'Submitted']}
+                  formatter={(value: unknown, _name: unknown, props: { payload?: { teacherOnly?: boolean } }) => [
+                    `${String(value)} ${Number(value) === 1 ? 'doubt' : 'doubts'}${props?.payload?.teacherOnly ? ' (Teacher only)' : ''}`,
+                    'Submitted',
+                  ]}
                 />
-                <Bar dataKey="doubts" radius={[0, 6, 6, 0]} fill="#3152E0" maxBarSize={32} />
+                <Bar dataKey="doubts" radius={[0, 6, 6, 0]} maxBarSize={32}>
+                  {clusterChartData.map((entry) => (
+                    <Cell
+                      key={entry.fullName}
+                      fill={entry.teacherOnly ? '#94A3B8' : '#3152E0'}
+                    />
+                  ))}
+                </Bar>
               </BarChart>
             </ResponsiveContainer>
           </div>

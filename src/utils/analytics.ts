@@ -303,9 +303,25 @@ export function calculateSessionStats(
 
   const {
     visibleClusters,
+    allClusters,
     suppressedClustersCount,
     suppressedDoubtsCount,
   } = groupDoubtsWithPrivacy(doubts, minClusterSize);
+
+  // Build teacher-facing cluster list containing every group (>= 1 doubt) with all cleaned doubts
+  const groupedByCluster = new Map<string, DoubtDoc[]>();
+  for (const d of doubts) {
+    const key = d.clusterId || slugifyClusterId(d.concept || d.topicTag || 'general');
+    const list = groupedByCluster.get(key);
+    if (list) list.push(d);
+    else groupedByCluster.set(key, [d]);
+  }
+  const teacherClusters: DoubtCluster[] = allClusters.map((c) => ({
+    ...c,
+    sampleDoubts: (groupedByCluster.get(c.clusterId) || c.sampleDoubts).slice().sort(
+      (a, b) => b.createdAt.localeCompare(a.createdAt) || b.upvoteCount - a.upvoteCount
+    ),
+  }));
 
   return {
     questionCount: qCount,
@@ -319,6 +335,7 @@ export function calculateSessionStats(
     redactedDoubtCount,
     unsureDoubtCount,
     languageCounts,
+    allClusters: teacherClusters,
     visibleClusters,
     suppressedClustersCount,
     suppressedDoubtsCount,
