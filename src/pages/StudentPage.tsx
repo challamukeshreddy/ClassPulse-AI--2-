@@ -107,20 +107,16 @@ export function StudentPage() {
     setLoadingSession(true);
     setSessionError(null);
 
-    if (!sessionId || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)) {
-      setSessionError('This session link looks invalid. Double-check the QR code or ask your teacher for a new link.');
-      setSession(null);
+    if (!sessionId) {
+      setSessionError('Missing session ID.');
       setLoadingSession(false);
       return;
     }
 
-    setStep('welcome');
-    setCurrentIdx(0);
-    setFeedbackMap({});
-    setFinalScore(null);
-    setSession(null);
-    setAlreadySubmitted(hasSubmittedQuizLocally(sessionId));
     setVotedIds(getLocalVotedDoubtIds(sessionId));
+    if (hasSubmittedQuizLocally(sessionId)) {
+      setAlreadySubmitted(true);
+    }
 
     getSessionById(sessionId)
       .then((found) => {
@@ -179,8 +175,11 @@ export function StudentPage() {
     setQuizError(null);
 
     try {
+      const activeQuestion = session.questionSet[currentIdx];
       const check = await checkAnswerApi({
         encryptedAnswerKey: session.encryptedAnswerKey,
+        sessionId: session.id,
+        questionId: activeQuestion?.id,
         questionIndex: currentIdx,
         selectedIndex: optionIdx,
       });
@@ -227,12 +226,24 @@ export function StudentPage() {
     setSubmittingQuiz(true);
     setQuizError(null);
 
+    let graded: Awaited<ReturnType<typeof gradeQuizApi>>;
     try {
-      const graded = await gradeQuizApi({
+      graded = await gradeQuizApi({
         encryptedAnswerKey: session.encryptedAnswerKey,
+        sessionId: session.id,
         answers: numericAnswers,
       });
+    } catch (err) {
+      setQuizError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to verify quiz answers with the server. Please retry.'
+      );
+      setSubmittingQuiz(false);
+      return;
+    }
 
+    try {
       const rawToken = getOrCreateSessionToken(session.id);
       if (!hasSubmittedQuizLocally(session.id)) {
         await submitQuizResponse({
@@ -467,9 +478,7 @@ export function StudentPage() {
             ) : session.status === 'completed' ? (
               <div className="space-y-3">
                 <p className="text-sm text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">
-                  {portalOpen
-                    ? 'This quiz session has ended, but you can still ask or upvote anonymous doubts.'
-                    : 'This quiz session has ended and doubt submission is closed. Previous doubts remain visible below.'}
+                  This quiz session has ended, but you can still view or upvote doubts.
                 </p>
                 <button
                   type="button"

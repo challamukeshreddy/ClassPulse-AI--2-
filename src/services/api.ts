@@ -63,12 +63,13 @@ export async function sealAnswerKeysApi(
 
 export async function revealAnswerKeysApi(
   teacherToken: string,
-  encryptedAnswerKey: string
+  encryptedAnswerKey: string,
+  sessionId?: string
 ): Promise<{ keys: AnswerKeyEntry[] }> {
   const res = await fetch('/api/quiz/reveal-keys', {
     method: 'POST',
     headers: authHeaders(teacherToken),
-    body: JSON.stringify({ encryptedAnswerKey }),
+    body: JSON.stringify({ encryptedAnswerKey, sessionId }),
   });
   return parseJsonOrThrow(res);
 }
@@ -98,6 +99,8 @@ export async function generateQuizApi(
 
 export async function checkAnswerApi(params: {
   encryptedAnswerKey: string;
+  sessionId?: string;
+  questionId?: string;
   questionIndex: number;
   selectedIndex: number;
 }): Promise<{
@@ -113,8 +116,66 @@ export async function checkAnswerApi(params: {
   return parseJsonOrThrow(res);
 }
 
+export async function fetchJoinCodesApi(
+  teacherToken: string
+): Promise<{ codes: Record<string, string> }> {
+  const res = await fetch('/api/sessions/join-codes', {
+    headers: { Authorization: `Bearer ${teacherToken}` },
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function ensureJoinCodeApi(
+  teacherToken: string,
+  sessionId: string
+): Promise<{ sessionId: string; joinCode: string }> {
+  const res = await fetch('/api/sessions/join-code', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+    body: JSON.stringify({ sessionId }),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function joinSessionByCodeApi(code: string): Promise<{
+  sessionId: string;
+  subject: string;
+  topic: string;
+  status: string;
+}> {
+  const res = await fetch('/api/sessions/join-by-code', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function fetchDemoSeedKeysApi(teacherToken: string): Promise<{
+  class1: { keys: AnswerKeyEntry[]; encryptedAnswerKey: string };
+  class2: { keys: AnswerKeyEntry[]; encryptedAnswerKey: string };
+}> {
+  const res = await fetch('/api/demo/seed-keys', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function resetDemoDataApi(teacherToken: string): Promise<{
+  deletedCounts: Record<string, number>;
+  totalDeleted: number;
+}> {
+  const res = await fetch('/api/demo/reset', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+  });
+  return parseJsonOrThrow(res);
+}
+
 export async function gradeQuizApi(params: {
   encryptedAnswerKey: string;
+  sessionId?: string;
   answers: number[];
 }): Promise<{
   score: number;

@@ -49,6 +49,7 @@ export interface SessionDoc {
   encryptedAnswerKey: string;
   questionCount: number;
   parentSessionId?: string | null;
+  joinCode?: string;
   isDemo: boolean;
 }
 

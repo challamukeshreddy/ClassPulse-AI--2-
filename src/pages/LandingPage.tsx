@@ -1,19 +1,40 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, QrCode, ShieldCheck, GitCompareArrows } from 'lucide-react';
+import { ArrowRight, QrCode, ShieldCheck, GitCompareArrows, AlertCircle, Hash } from 'lucide-react';
+import { joinSessionByCodeApi } from '../services/api';
 
 const HERO_IMAGE = '/src/assets/images/classpulse_hero_editorial_1797627518289.jpg';
 
 export function LandingPage() {
   const navigate = useNavigate();
   const [sessionCode, setSessionCode] = useState('');
+  const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
-  const handleJoin = (e: FormEvent) => {
+  const handleJoin = async (e: FormEvent) => {
     e.preventDefault();
-    const cleaned = sessionCode.trim();
-    if (!cleaned) return;
-    navigate(`/s/${encodeURIComponent(cleaned)}`);
+    const digitsOnly = sessionCode.replace(/\D/g, '').slice(0, 6);
+    setJoinError(null);
+
+    if (digitsOnly.length !== 6) {
+      setJoinError('Please enter the 6-digit numeric joining code from your teacher.');
+      return;
+    }
+
+    setJoining(true);
+    try {
+      const result = await joinSessionByCodeApi(digitsOnly);
+      navigate(`/s/${encodeURIComponent(result.sessionId)}`);
+    } catch (err) {
+      setJoinError(
+        err instanceof Error
+          ? err.message
+          : 'Could not verify that joining code. Please try again.'
+      );
+    } finally {
+      setJoining(false);
+    }
   };
 
   return (
@@ -79,26 +100,46 @@ export function LandingPage() {
               </Link>
             </div>
 
-            <form onSubmit={handleJoin} className="max-w-md pt-6 border-t border-slate-200/90">
-              <label htmlFor="join-code-input" className="block text-xs font-medium text-slate-600 mb-2">
-                Have a session code from your teacher?
+            <form onSubmit={handleJoin} className="max-w-md pt-6 border-t border-slate-200/90 space-y-2.5">
+              <label htmlFor="join-code-input" className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                <Hash className="w-3.5 h-3.5 text-[#3152E0]" />
+                Join with code
               </label>
               <div className="flex gap-2">
                 <input
                   id="join-code-input"
                   type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  pattern="\d{6}"
                   value={sessionCode}
-                  onChange={(e) => setSessionCode(e.target.value)}
-                  placeholder="Enter code (e.g., demo-recursion-v1)"
-                  className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#3152E0]/30 focus:border-[#3152E0]"
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+                    setSessionCode(digits);
+                    if (joinError) setJoinError(null);
+                  }}
+                  placeholder="Enter 6-digit code"
+                  aria-describedby={joinError ? 'join-code-error' : undefined}
+                  className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 font-mono tracking-[0.2em] text-base font-semibold text-slate-900 placeholder:font-sans placeholder:tracking-normal placeholder:font-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#3152E0]/30 focus:border-[#3152E0]"
                 />
                 <button
                   type="submit"
-                  className="px-4 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium pulse-transition whitespace-nowrap shrink-0"
+                  disabled={joining}
+                  className="px-4 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 text-white text-sm font-medium pulse-transition whitespace-nowrap shrink-0"
                 >
-                  Join
+                  {joining ? 'Joining…' : 'Join Session'}
                 </button>
               </div>
+              {joinError && (
+                <p id="join-code-error" role="alert" className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 flex items-start gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{joinError}</span>
+                </p>
+              )}
+              <p className="text-[11px] text-slate-500">
+                Or scan the QR code projected by your teacher on the board.
+              </p>
             </form>
           </div>
 

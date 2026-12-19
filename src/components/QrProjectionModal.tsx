@@ -6,11 +6,17 @@ import type { SessionDoc } from '../types/classpulse';
 interface QrProjectionModalProps {
   session: SessionDoc;
   joinUrl: string;
+  joinCode?: string | null;
   onClose: () => void;
 }
 
-export function QrProjectionModal({ session, joinUrl, onClose }: QrProjectionModalProps) {
+export function QrProjectionModal({ session, joinUrl, joinCode, onClose }: QrProjectionModalProps) {
   const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const formattedCode = joinCode && /^\d{6}$/.test(joinCode)
+    ? `${joinCode.slice(0, 3)} ${joinCode.slice(3)}`
+    : joinCode;
 
   const handleCopy = async () => {
     try {
@@ -19,6 +25,17 @@ export function QrProjectionModal({ session, joinUrl, onClose }: QrProjectionMod
       setTimeout(() => setCopied(false), 2000);
     } catch {
       // Clipboard API fallback not needed beyond inline display
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (!joinCode) return;
+    try {
+      await navigator.clipboard.writeText(joinCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      // Ignore clipboard failure
     }
   };
 
@@ -50,12 +67,37 @@ export function QrProjectionModal({ session, joinUrl, onClose }: QrProjectionMod
           {session.topic}
         </h2>
 
-        <div className="inline-flex items-center justify-center p-5 bg-white border border-slate-200 rounded-2xl mb-6">
-          <QRCodeSVG value={joinUrl} size={240} level="M" />
+        <div className="inline-flex items-center justify-center p-5 bg-white border border-slate-200 rounded-2xl mb-5">
+          <QRCodeSVG value={joinUrl} size={220} level="M" />
         </div>
 
+        {formattedCode && (
+          <div className="bg-indigo-50/70 border border-indigo-200 rounded-2xl px-5 py-4 mb-5 flex flex-col items-center gap-2">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#3152E0]">
+              Or join with 6-digit code
+            </p>
+            <div className="flex items-center gap-3">
+              <span
+                data-testid="modal-join-code"
+                className="font-mono text-4xl font-extrabold tracking-[0.18em] text-slate-900 tabular-nums"
+              >
+                {formattedCode}
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyCode}
+                aria-label="Copy 6-digit joining code"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-indigo-200 hover:bg-indigo-100 text-[#3152E0] text-xs font-semibold pulse-transition whitespace-nowrap"
+              >
+                {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedCode ? 'Copied' : 'Copy code'}
+              </button>
+            </div>
+          </div>
+        )}
+
         <p className="text-sm text-slate-600 mb-3">
-          Scan with your phone camera to join anonymously — no login required.
+          Scan with your phone camera or enter the code on the home page — no login required.
         </p>
 
         <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-mono text-xs text-slate-700 break-all mb-5">

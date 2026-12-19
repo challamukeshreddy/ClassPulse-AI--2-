@@ -43,6 +43,8 @@ import {
 import {
   analyzeSessionApi,
   compareSessionsApi,
+  ensureJoinCodeApi,
+  fetchJoinCodesApi,
   generateQuizApi,
   groupDoubtsApi,
   loginTeacher,
@@ -122,6 +124,8 @@ export function TeacherPage() {
   // QR projection & copy state
   const [showQrModal, setShowQrModal] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [joinCodes, setJoinCodes] = useState<Record<string, string>>({});
 
   // Demo reset & toast banner
   const [confirmingDemoReset, setConfirmingDemoReset] = useState(false);
@@ -187,6 +191,11 @@ export function TeacherPage() {
     return `${window.location.origin}/s/${selectedSession.id}`;
   }, [selectedSession]);
 
+  const selectedJoinCode = selectedSession ? joinCodes[selectedSession.id] || selectedSession.joinCode || null : null;
+
+  const formatCode = (code?: string | null) =>
+    code && /^\d{6}$/.test(code) ? `${code.slice(0, 3)} ${code.slice(3)}` : code || '';
+
   // Seed demo data once after login (never duplicates) and subscribe to sessions
   useEffect(() => {
     if (!teacherToken) return;
@@ -208,6 +217,14 @@ export function TeacherPage() {
         setSessionsError(err instanceof Error ? err.message : 'Unable to initialize Firestore demo data.');
       });
 
+    fetchJoinCodesApi(teacherToken)
+      .then(({ codes }) => {
+        if (active) setJoinCodes((prev) => ({ ...codes, ...prev }));
+      })
+      .catch(() => {
+        // Non-blocking; individual codes will be ensured on selection
+      });
+
     const unsub = subscribeSessions(
       (list) => {
         setSessions(list);
@@ -227,6 +244,25 @@ export function TeacherPage() {
       unsub();
     };
   }, [teacherToken]);
+
+  // Ensure selected active/draft session has a unique 6-digit joining code
+  useEffect(() => {
+    if (!teacherToken || !selectedSession?.id) return;
+    if (joinCodes[selectedSession.id]) return;
+    let active = true;
+    ensureJoinCodeApi(teacherToken, selectedSession.id)
+      .then(({ joinCode }) => {
+        if (active) {
+          setJoinCodes((prev) => ({ ...prev, [selectedSession.id]: joinCode }));
+        }
+      })
+      .catch(() => {
+        // Keep dashboard usable even if code generation briefly fails
+      });
+    return () => {
+      active = false;
+    };
+  }, [teacherToken, selectedSession?.id, joinCodes]);
 
   // Subscribe to real-time responses & doubts for the active session
   useEffect(() => {
@@ -354,6 +390,13 @@ export function TeacherPage() {
       setShowCreator(false);
       setFollowUpParent(null);
       setReviewError(null);
+      ensureJoinCodeApi(teacherToken, created.id)
+        .then(({ joinCode }) => {
+          setJoinCodes((prev) => ({ ...prev, [created.id]: joinCode }));
+        })
+        .catch(() => {
+          // Will retry automatically when session is selected/launched
+        });
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : 'Could not create session. Please retry.');
     } finally {
@@ -365,7 +408,7 @@ export function TeacherPage() {
     if (!teacherToken) return;
     setReviewError(null);
     try {
-      const { keys } = await revealAnswerKeysApi(teacherToken, s.encryptedAnswerKey);
+      const { keys } = await revealAnswerKeysApi(teacherToken, s.encryptedAnswerKey, s.id);
       setReviewSession(s);
       setReviewQuestions(s.questionSet);
       setReviewAnswerKeys(keys);
@@ -440,6 +483,15 @@ export function TeacherPage() {
         true,
         reviewSession.doubtDurationHours
       );
+      let launchedCode = joinCodes[reviewSession.id] || '';
+      try {
+        const ensured = await ensureJoinCodeApi(teacherToken, reviewSession.id);
+        launchedCode = ensured.joinCode;
+        setJoinCodes((prev) => ({ ...prev, [reviewSession.id]: ensured.joinCode }));
+      } catch {
+        // Non-blocking fallback to QR code link
+      }
+
       setSelectedSessionId(reviewSession.id);
       if (reviewSession.parentSessionId) {
         setParentCompId(reviewSession.parentSessionId);
@@ -451,7 +503,9 @@ export function TeacherPage() {
       setShowQrModal(true);
       setActionBanner({
         kind: 'success',
-        text: `Session "${reviewSession.topic}" is now live. Project the QR code for students to join.`,
+        text: launchedCode
+          ? `Session "${reviewSession.topic}" is now live. Share QR code or joining code ${formatCode(launchedCode)}.`
+          : `Session "${reviewSession.topic}" is now live. Project the QR code for students to join.`,
       });
     } catch (err) {
       setReviewError(err instanceof Error ? err.message : 'Could not activate session.');
@@ -643,6 +697,17 @@ export function TeacherPage() {
       await navigator.clipboard.writeText(joinUrl);
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopyJoinCode = async () => {
+    if (!selectedJoinCode) return;
+    try {
+      await navigator.clipboard.writeText(selectedJoinCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
     } catch {
       // Ignore clipboard failure
     }
@@ -924,6 +989,11 @@ export function TeacherPage() {
                         <p className="text-xs text-slate-500 mt-1">
                           {s.subject} · {formatCoarseTime(s.createdAt)}
                         </p>
+                        {joinCodes[s.id] && (
+                          <p className="text-xs font-mono font-semibold text-[#3152E0] mt-1.5">
+                            Code: {formatCode(joinCodes[s.id])}
+                          </p>
+                        )}
                       </button>
                     ))
                   )}
@@ -955,6 +1025,11 @@ export function TeacherPage() {
                         <p className="text-xs text-slate-500 mt-1">
                           {s.subject} · {formatCoarseTime(s.createdAt)}
                         </p>
+                        {joinCodes[s.id] && (
+                          <p className="text-xs font-mono font-semibold text-[#3152E0] mt-1.5">
+                            Code: {formatCode(joinCodes[s.id])}
+                          </p>
+                        )}
                       </button>
                     ))
                   )}
@@ -1126,11 +1201,31 @@ export function TeacherPage() {
                 <div className="space-y-1.5 max-w-[260px]">
                   <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
                     <QrCode className="w-3.5 h-3.5 text-[#3152E0]" />
-                    Student join link
+                    Join code &amp; link
                   </p>
+                  {selectedJoinCode ? (
+                    <div className="flex items-center gap-2">
+                      <span
+                        data-testid="teacher-join-code"
+                        className="font-mono text-lg font-extrabold tracking-[0.14em] text-[#3152E0] tabular-nums"
+                      >
+                        {formatCode(selectedJoinCode)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleCopyJoinCode}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[11px] font-semibold text-[#3152E0] pulse-transition whitespace-nowrap"
+                      >
+                        {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        {copiedCode ? 'Copied' : 'Copy code'}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-400">Generating 6-digit code…</p>
+                  )}
                   <p
                     title={joinUrl}
-                    className="font-mono text-xs text-slate-700 truncate"
+                    className="font-mono text-[11px] text-slate-500 truncate"
                   >
                     /s/{selectedSession.id}
                   </p>
@@ -1472,6 +1567,7 @@ export function TeacherPage() {
         <QrProjectionModal
           session={selectedSession}
           joinUrl={joinUrl}
+          joinCode={selectedJoinCode}
           onClose={() => setShowQrModal(false)}
         />
       )}

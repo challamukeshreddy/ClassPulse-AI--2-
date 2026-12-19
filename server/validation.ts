@@ -196,17 +196,29 @@ export const compareVerdictResponseSchema = z.object({
 
 export const checkAnswerRequestSchema = z.object({
   encryptedAnswerKey: z.string().min(16).max(24000),
+  sessionId: z.string().min(1).max(128).optional(),
+  questionId: z.string().min(1).max(64).optional(),
   questionIndex: z.number().int().min(0).max(9),
   selectedIndex: z.number().int().min(0).max(3),
 });
 
 export const gradeQuizRequestSchema = z.object({
   encryptedAnswerKey: z.string().min(16).max(24000),
+  sessionId: z.string().min(1).max(128).optional(),
   answers: z.array(z.number().int().min(0).max(3)).min(1).max(10),
 });
 
 export const revealKeysRequestSchema = z.object({
   encryptedAnswerKey: z.string().min(16).max(24000),
+  sessionId: z.string().min(1).max(128).optional(),
+});
+
+export const joinCodeRequestSchema = z.object({
+  sessionId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+});
+
+export const joinByCodeRequestSchema = z.object({
+  code: z.string().trim().regex(/^\d{6}$/, 'Please enter a valid 6-digit numeric session code.'),
 });
 
 export const sealKeysRequestSchema = z.object({

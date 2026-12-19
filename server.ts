@@ -21,7 +21,16 @@ import {
   requireTeacherAuth,
   verifyTeacherPasscode,
 } from './server/auth.ts';
-import { decryptAnswerKey, encryptAnswerKey } from './server/answerKey.ts';
+import { doc, getDoc } from 'firebase/firestore';
+import { encryptAnswerKey, findAnswerKeyEntry, resolveAnswerKeys } from './server/answerKey.ts';
+import { DEMO_KEYS_CLASS_1, DEMO_KEYS_CLASS_2 } from './server/demoKeys.ts';
+import { deleteDemoDataOnServer } from './server/demoReset.ts';
+import { getServerFirestore } from './server/firestore.ts';
+import {
+  getOrCreateJoinCodeForSession,
+  listSessionJoinCodes,
+  resolveJoinCodeToSessionId,
+} from './server/joinCodes.ts';
 import {
   analyzeSession,
   cleanDoubt,
@@ -37,6 +46,8 @@ import {
   generateQuizRequestSchema,
   gradeQuizRequestSchema,
   groupDoubtsRequestSchema,
+  joinByCodeRequestSchema,
+  joinCodeRequestSchema,
   revealKeysRequestSchema,
   sealKeysRequestSchema,
 } from './server/validation.ts';
@@ -105,11 +116,133 @@ async function startServer() {
       return;
     }
     try {
-      const keys = decryptAnswerKey(parsed.data.encryptedAnswerKey);
+      const keys = resolveAnswerKeys(parsed.data.encryptedAnswerKey, parsed.data.sessionId);
       res.json({ keys });
-    } catch (err) {
-      console.warn('[answerKey] reveal-keys failed:', err instanceof Error ? err.message : 'unknown error');
+    } catch {
       res.status(400).json({ error: 'Could not decrypt quiz answer key.' });
+    }
+  });
+
+  // --- Session 6-Digit Numeric Joining Codes ---
+  app.get('/api/sessions/join-codes', requireTeacherAuth, (_req, res) => {
+    res.json({ codes: listSessionJoinCodes() });
+  });
+
+  app.post('/api/sessions/join-code', requireTeacherAuth, async (req, res) => {
+    const parsed = joinCodeRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    try {
+      const db = getServerFirestore();
+      const snap = await getDoc(doc(db, 'sessions', parsed.data.sessionId));
+      if (!snap.exists()) {
+        res.status(404).json({ error: 'Session not found in Firestore.' });
+        return;
+      }
+      const joinCode = await getOrCreateJoinCodeForSession(parsed.data.sessionId);
+      res.json({ sessionId: parsed.data.sessionId, joinCode });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to generate session joining code.',
+      });
+    }
+  });
+
+  app.post('/api/sessions/join-by-code', async (req, res) => {
+    const parsed = joinByCodeRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Please enter a valid 6-digit numeric session code.',
+      });
+      return;
+    }
+    try {
+      const sessionId = await resolveJoinCodeToSessionId(parsed.data.code);
+      if (!sessionId) {
+        res.status(404).json({
+          error: 'Invalid joining code. Please check the 6-digit code shown by your teacher.',
+        });
+        return;
+      }
+      const db = getServerFirestore();
+      const snap = await getDoc(doc(db, 'sessions', sessionId));
+      if (!snap.exists()) {
+        res.status(404).json({
+          error: 'This joining code is no longer linked to an active session.',
+        });
+        return;
+      }
+      const data = snap.data() as {
+        status?: string;
+        doubtDeadline?: string | null;
+        subject?: string;
+        topic?: string;
+      };
+      if (data.status === 'draft') {
+        res.status(403).json({
+          error: 'This session has not started yet. Ask your teacher to go live first.',
+        });
+        return;
+      }
+      if (data.status === 'completed') {
+        res.status(410).json({
+          error: 'This session has already closed and is no longer accepting new students.',
+        });
+        return;
+      }
+      if (data.doubtDeadline) {
+        const deadlineMs = Date.parse(data.doubtDeadline);
+        if (Number.isFinite(deadlineMs) && Date.now() > deadlineMs) {
+          res.status(410).json({
+            error: 'This session has expired and is no longer accepting new students.',
+          });
+          return;
+        }
+      }
+      // Return only safe public routing metadata — never expose answer keys or internals
+      res.json({
+        sessionId,
+        subject: typeof data.subject === 'string' ? data.subject : '',
+        topic: typeof data.topic === 'string' ? data.topic : '',
+        status: data.status || 'active',
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to validate joining code right now. Please retry.',
+      });
+    }
+  });
+
+  // --- Demo Data Management (Teacher Protected, Demo-Scoped Only) ---
+  app.post('/api/demo/seed-keys', requireTeacherAuth, (_req, res) => {
+    try {
+      res.json({
+        class1: {
+          keys: DEMO_KEYS_CLASS_1,
+          encryptedAnswerKey: encryptAnswerKey(DEMO_KEYS_CLASS_1),
+        },
+        class2: {
+          keys: DEMO_KEYS_CLASS_2,
+          encryptedAnswerKey: encryptAnswerKey(DEMO_KEYS_CLASS_2),
+        },
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to prepare demo answer keys.',
+      });
+    }
+  });
+
+  app.post('/api/demo/reset', requireTeacherAuth, async (_req, res) => {
+    try {
+      const summary = await deleteDemoDataOnServer();
+      res.json(summary);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to clear demo records safely.',
+      });
     }
   });
 
@@ -121,10 +254,10 @@ async function startServer() {
       return;
     }
     try {
-      const keys = decryptAnswerKey(parsed.data.encryptedAnswerKey);
-      const entry = keys[parsed.data.questionIndex];
+      const keys = resolveAnswerKeys(parsed.data.encryptedAnswerKey, parsed.data.sessionId);
+      const entry = findAnswerKeyEntry(keys, parsed.data.questionIndex, parsed.data.questionId);
       if (!entry) {
-        res.status(404).json({ error: 'Question not found in answer key.' });
+        res.status(404).json({ error: 'Question not found in session answer key.' });
         return;
       }
       const isCorrect = parsed.data.selectedIndex === entry.correctAnswerIndex;
@@ -134,8 +267,10 @@ async function startServer() {
         explanation: entry.explanation,
       });
     } catch (err) {
-      console.warn('[answerKey] check-answer failed:', err instanceof Error ? err.message : 'unknown error');
-      res.status(400).json({ error: 'Unable to verify answer against session key.' });
+      console.error('[check-answer] verification failed:', err instanceof Error ? err.message : String(err));
+      res.status(400).json({
+        error: 'Unable to verify answer against session key. The session may have been sealed with a different server secret — ask your teacher to reopen or reset the session.',
+      });
     }
   });
 
@@ -147,7 +282,7 @@ async function startServer() {
       return;
     }
     try {
-      const keys = decryptAnswerKey(parsed.data.encryptedAnswerKey);
+      const keys = resolveAnswerKeys(parsed.data.encryptedAnswerKey, parsed.data.sessionId);
       if (parsed.data.answers.length !== keys.length) {
         res.status(400).json({
           error: `Please answer all ${keys.length} questions before submitting.`,
@@ -164,8 +299,7 @@ async function startServer() {
           explanation: k.explanation,
         })),
       });
-    } catch (err) {
-      console.warn('[answerKey] grade failed:', err instanceof Error ? err.message : 'unknown error');
+    } catch {
       res.status(400).json({ error: 'Unable to grade quiz responses.' });
     }
   });
@@ -307,17 +441,7 @@ async function startServer() {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
-      // Express 4 does not support '/{*splat}' (Express 5 syntax); use method-checked
-      // fallback middleware so SPA deep links like /s/:sessionId work in production.
-      app.use((req, res, next) => {
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
-          next();
-          return;
-        }
-        if (req.path === '/api' || req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
-          next();
-          return;
-        }
+      app.get('/{*splat}', (_req, res) => {
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }

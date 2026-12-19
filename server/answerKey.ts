@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { DEMO_ANSWER_KEYS_BY_SESSION_ID } from './demoKeys.ts';
 
 /**
  * Encrypts quiz answer keys (correctAnswerIndex & explanation) using AES-256-GCM
@@ -40,6 +41,7 @@ const LEGACY_V1_DEMO_KEY_HEX = '95ce4ab1a8571ce541204449877b43ca3f9cd00a5c94ba1c
 
 let cachedWorkspaceSeed: string | null = null;
 let ephemeralFallbackKey: Buffer | null = null;
+let warnedShortSecret = false;
 
 function getWorkspaceSeed(): string {
   if (cachedWorkspaceSeed !== null) return cachedWorkspaceSeed;
@@ -80,6 +82,12 @@ function getEncryptionKey(): Buffer {
   const explicit = process.env.ANSWER_KEY_SECRET?.trim();
   if (explicit && explicit.length >= 8) {
     return crypto.createHash('sha256').update(`classpulse-key:${explicit}`).digest();
+  }
+  if (explicit && explicit.length > 0 && !warnedShortSecret) {
+    warnedShortSecret = true;
+    console.warn(
+      `[answerKey] ANSWER_KEY_SECRET is shorter than 8 characters (length=${explicit.length}); using stable workspace key.`
+    );
   }
   const workspaceKey = deriveWorkspaceKey();
   if (workspaceKey) {
@@ -184,4 +192,40 @@ export function decryptAnswerKey(envelope: string): ServerAnswerKeyEntry[] {
       ? `Unable to decrypt answer key (${lastError.message}).`
       : 'Unable to decrypt answer key with any configured key.'
   );
+}
+
+/**
+ * Resolves answer keys using AES-256-GCM decryption first (trying primary,
+ * workspace, and legacy key candidates), falling back to the built-in canonical
+ * demo keys only when a pre-seeded demo session in shared Firestore cannot be decrypted.
+ */
+export function resolveAnswerKeys(envelope: string, sessionId?: string): ServerAnswerKeyEntry[] {
+  try {
+    return decryptAnswerKey(envelope);
+  } catch (err) {
+    if (sessionId && Object.prototype.hasOwnProperty.call(DEMO_ANSWER_KEYS_BY_SESSION_ID, sessionId)) {
+      return answerKeyListSchema.parse(DEMO_ANSWER_KEYS_BY_SESSION_ID[sessionId]);
+    }
+    throw err;
+  }
+}
+
+/**
+ * Matches a question inside a resolved answer key by questionIndex and
+ * (when provided) verifies the questionId matches to prevent stale/mismatched submissions.
+ */
+export function findAnswerKeyEntry(
+  keys: ServerAnswerKeyEntry[],
+  questionIndex: number,
+  questionId?: string
+): ServerAnswerKeyEntry | null {
+  const byIndex = keys[questionIndex];
+  if (byIndex && (!questionId || byIndex.id === questionId)) {
+    return byIndex;
+  }
+  if (questionId) {
+    const byId = keys.find((k) => k.id === questionId);
+    if (byId) return byId;
+  }
+  return null;
 }

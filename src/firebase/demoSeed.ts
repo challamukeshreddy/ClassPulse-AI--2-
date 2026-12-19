@@ -1,6 +1,6 @@
-import { collection, deleteDoc, doc, getDoc, getDocs, limit, query, where, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, writeBatch } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './config';
-import { sealAnswerKeysApi } from '../services/api';
+import { fetchDemoSeedKeysApi, resetDemoDataApi } from '../services/api';
 import {
   computeDoubtDeadline,
   DEFAULT_DOUBT_DURATION_HOURS,
@@ -8,7 +8,10 @@ import {
   slugifyClusterId,
 } from '../utils/analytics';
 import { sha256Hex } from '../utils/tokens';
-import type { AnswerKeyEntry, ConfidenceRating, PublicQuestion } from '../types/classpulse';
+import type { ConfidenceRating, PublicQuestion } from '../types/classpulse';
+
+export const DEMO_SESSION_ID = 'demo-recursion-v1';
+export const DEMO_FOLLOWUP_ID = 'demo-recursion-followup-v1';
 
 /**
  * Clearly labelled DEMO DATA for judges.
@@ -25,8 +28,7 @@ import type { AnswerKeyEntry, ConfidenceRating, PublicQuestion } from '../types/
  * Never duplicates demo data on repeated loads.
  */
 
-export const DEMO_SESSION_ID = 'demo-recursion-v1';
-export const DEMO_FOLLOWUP_ID = 'demo-recursion-followup-v1';
+
 
 const DEMO_QUESTIONS_CLASS_1: PublicQuestion[] = [
   {
@@ -76,34 +78,6 @@ const DEMO_QUESTIONS_CLASS_1: PublicQuestion[] = [
   },
 ];
 
-const DEMO_KEYS_CLASS_1: AnswerKeyEntry[] = [
-  {
-    id: 'q1',
-    correctAnswerIndex: 1,
-    explanation: 'Without a stopping base case, every recursive call pushes a new frame until stack memory is exhausted.',
-  },
-  {
-    id: 'q2',
-    correctAnswerIndex: 1,
-    explanation: 'The last called function must finish first, so runtimes store stack frames in LIFO order.',
-  },
-  {
-    id: 'q3',
-    correctAnswerIndex: 2,
-    explanation: 'Each call branches into two smaller subcalls and recomputes overlapping values exponentially.',
-  },
-  {
-    id: 'q4',
-    correctAnswerIndex: 1,
-    explanation: 'Tail recursion leaves no pending work after the recursive call returns, allowing frame reuse in some compilers.',
-  },
-  {
-    id: 'q5',
-    correctAnswerIndex: 1,
-    explanation: 'Dividing the array in half each step produces a call depth proportional to log2(n).',
-  },
-];
-
 const DEMO_QUESTIONS_CLASS_2: PublicQuestion[] = [
   {
     id: 'q1',
@@ -149,34 +123,6 @@ const DEMO_QUESTIONS_CLASS_2: PublicQuestion[] = [
     options: ['About 6–7 frames (O(log n))', '64 frames (O(n))', '4096 frames (O(n^2))', 'Always 1 frame'],
     conceptTag: 'Stack Depth',
     difficulty: 'hard',
-  },
-];
-
-const DEMO_KEYS_CLASS_2: AnswerKeyEntry[] = [
-  {
-    id: 'q1',
-    correctAnswerIndex: 1,
-    explanation: 'Returning once n reaches 0 halts further recursive calls cleanly.',
-  },
-  {
-    id: 'q2',
-    correctAnswerIndex: 2,
-    explanation: 'A(1) sits at the top of the LIFO call stack and completes before A(2) and A(3).',
-  },
-  {
-    id: 'q3',
-    correctAnswerIndex: 1,
-    explanation: 'Caching each Fibonacci value prevents repeated subtree recomputation.',
-  },
-  {
-    id: 'q4',
-    correctAnswerIndex: 2,
-    explanation: 'Passing the accumulator makes factHelper the final operation with no pending multiplication.',
-  },
-  {
-    id: 'q5',
-    correctAnswerIndex: 0,
-    explanation: 'Halving 64 items each step takes log2(64) + 1 = 7 frames at most.',
   },
 ];
 
@@ -549,36 +495,16 @@ export async function ensureDemoDataExists(teacherToken: string): Promise<boolea
   }
 }
 
-export async function deleteDemoData(): Promise<void> {
-  const collectionsToClean = ['responses', 'doubts', 'doubtClusters', 'votes', 'reports'];
-  for (const colName of collectionsToClean) {
-    try {
-      const q = query(collection(db, colName), where('isDemo', '==', true), limit(400));
-      const snap = await getDocs(q);
-      for (const d of snap.docs) {
-        await deleteDoc(doc(db, colName, d.id));
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, colName);
-    }
-  }
-  for (const sid of [DEMO_FOLLOWUP_ID, DEMO_SESSION_ID]) {
-    try {
-      const sDoc = await getDoc(doc(db, 'sessions', sid));
-      if (sDoc.exists() && sDoc.data()?.isDemo === true) {
-        await deleteDoc(doc(db, 'sessions', sid));
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `sessions/${sid}`);
-    }
-  }
+export async function deleteDemoData(teacherToken: string): Promise<void> {
+  await resetDemoDataApi(teacherToken);
 }
 
 export async function seedDemoData(teacherToken: string): Promise<void> {
-  const [{ encryptedAnswerKey: key1 }, { encryptedAnswerKey: key2 }] = await Promise.all([
-    sealAnswerKeysApi(teacherToken, DEMO_KEYS_CLASS_1),
-    sealAnswerKeysApi(teacherToken, DEMO_KEYS_CLASS_2),
-  ]);
+  const { class1, class2 } = await fetchDemoSeedKeysApi(teacherToken);
+  const key1 = class1.encryptedAnswerKey;
+  const key2 = class2.encryptedAnswerKey;
+  const demoKeysClass1 = class1.keys;
+  const demoKeysClass2 = class2.keys;
 
   const nowMs = Date.now();
   const class1Created = roundTimestampToTenMinutes(nowMs - 2 * 60 * 60 * 1000);
@@ -633,7 +559,7 @@ export async function seedDemoData(teacherToken: string): Promise<void> {
     const tokenHash = await sha256Hex(`demo-c1-student-${i + 1}`);
     const responseId = `${DEMO_SESSION_ID}_${tokenHash}`;
     const answers = pattern.map((correct, qIdx) =>
-      correct ? DEMO_KEYS_CLASS_1[qIdx].correctAnswerIndex : (DEMO_KEYS_CLASS_1[qIdx].correctAnswerIndex + 1 + (i % 2)) % 4
+      correct ? demoKeysClass1[qIdx].correctAnswerIndex : (demoKeysClass1[qIdx].correctAnswerIndex + 1 + (i % 2)) % 4
     );
     const score = pattern.filter(Boolean).length;
     const confidenceRatings = pattern.map((correct, qIdx) => confidenceForPattern(correct, i + qIdx));
@@ -654,7 +580,7 @@ export async function seedDemoData(teacherToken: string): Promise<void> {
     const tokenHash = await sha256Hex(`demo-c2-student-${i + 1}`);
     const responseId = `${DEMO_FOLLOWUP_ID}_${tokenHash}`;
     const answers = pattern.map((correct, qIdx) =>
-      correct ? DEMO_KEYS_CLASS_2[qIdx].correctAnswerIndex : (DEMO_KEYS_CLASS_2[qIdx].correctAnswerIndex + 1) % 4
+      correct ? demoKeysClass2[qIdx].correctAnswerIndex : (demoKeysClass2[qIdx].correctAnswerIndex + 1) % 4
     );
     const score = pattern.filter(Boolean).length;
     const confidenceRatings = pattern.map((correct, qIdx) => confidenceForPattern(correct, i + qIdx + 1));
@@ -705,6 +631,6 @@ export async function seedDemoData(teacherToken: string): Promise<void> {
 }
 
 export async function resetDemoData(teacherToken: string): Promise<void> {
-  await deleteDemoData();
+  await deleteDemoData(teacherToken);
   await seedDemoData(teacherToken);
 }

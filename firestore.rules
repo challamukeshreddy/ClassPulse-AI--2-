@@ -45,7 +45,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'subject', 'topic', 'learningMaterial', 'status', 'createdAt', 'updatedAt',
           'doubtDeadline', 'doubtDurationHours',
-          'questionSet', 'encryptedAnswerKey', 'questionCount', 'parentSessionId', 'isDemo'
+          'questionSet', 'encryptedAnswerKey', 'questionCount', 'parentSessionId', 'joinCode', 'isDemo'
         ])
         && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
         && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 160
@@ -59,6 +59,7 @@ service cloud.firestore {
         && data.encryptedAnswerKey is string && data.encryptedAnswerKey.size() >= 16 && data.encryptedAnswerKey.size() <= 24000
         && data.questionCount is int && data.questionCount >= 1 && data.questionCount <= 10
         && (!('parentSessionId' in data) || data.parentSessionId == null || isValidId(data.parentSessionId))
+        && (!('joinCode' in data) || (data.joinCode is string && data.joinCode.matches('^[0-9]{6}$')))
         && data.isDemo is bool;
     }
 
@@ -166,6 +167,21 @@ service cloud.firestore {
     match /test/connection {
       allow get: if true;
       allow list, write: if false;
+    }
+
+    // Numeric 6-digit joining codes (maps code -> sessionId without exposing answers)
+    match /joinCodes/{code} {
+      allow get: if code.matches('^[0-9]{6}$');
+      allow list: if false;
+      allow create: if code.matches('^[0-9]{6}$')
+        && incoming().keys().hasAll(['code', 'sessionId', 'createdAt'])
+        && incoming().keys().hasOnly(['code', 'sessionId', 'createdAt'])
+        && incoming().code == code
+        && isValidId(incoming().sessionId)
+        && isValidTimestampStr(incoming().createdAt)
+        && exists(/databases/$(database)/documents/sessions/$(incoming().sessionId));
+      allow update: if false;
+      allow delete: if false;
     }
 
     // Classroom sessions

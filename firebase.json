@@ -1,0 +1,8 @@
+{
+  "firestore": {
+    "databaseId": "ai-studio-classpulseai-48bb82c5-247b-4f45-ab15-0900a8bd3418",
+    "rules": "firestore.rules",
+    "edition": "ENTERPRISE",
+    "dataAccessMode": "FIRESTORE_NATIVE"
+  }
+}
