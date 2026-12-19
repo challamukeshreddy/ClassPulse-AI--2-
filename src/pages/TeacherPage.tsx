@@ -355,7 +355,7 @@ export function TeacherPage() {
     doubtDurationHours: number;
     learningMaterial: string;
   }) => {
-    if (!teacherToken) return;
+    if (!teacherToken || creatingQuiz) return;
     setCreatingQuiz(true);
     setCreateError(null);
     try {
@@ -428,7 +428,7 @@ export function TeacherPage() {
   };
 
   const handleRegenerateReview = async () => {
-    if (!teacherToken || !reviewSession) return;
+    if (!teacherToken || !reviewSession || regeneratingQuiz) return;
     setRegeneratingQuiz(true);
     setReviewError(null);
     try {
@@ -438,6 +438,7 @@ export function TeacherPage() {
         questionCount: reviewQuestions.length || reviewSession.questionCount || 5,
         learningMaterial: reviewSession.learningMaterial,
         isFollowUp: Boolean(reviewSession.parentSessionId),
+        forceRegenerate: true,
       });
       await updateSessionDraftQuestions(
         reviewSession.id,
@@ -531,7 +532,20 @@ export function TeacherPage() {
   };
 
   const handleGroupDoubts = async () => {
-    if (!teacherToken || !selectedSession || doubts.length === 0) return;
+    if (!teacherToken || !selectedSession || doubts.length === 0 || groupingDoubts) return;
+    // Reuse saved semantic grouping when no new doubts have arrived
+    if (
+      doubtClustersDoc &&
+      doubtClustersDoc.sessionId === selectedSession.id &&
+      doubtClustersDoc.totalDoubtsAnalyzed === doubts.length &&
+      !groupingError
+    ) {
+      setActionBanner({
+        kind: 'success',
+        text: 'Doubt groups are already up to date — reused saved analysis without calling Gemini.',
+      });
+      return;
+    }
     setGroupingDoubts(true);
     setGroupingError(null);
     try {
@@ -563,7 +577,23 @@ export function TeacherPage() {
   };
 
   const handleGenerateReport = async () => {
-    if (!teacherToken || !selectedSession || !stats) return;
+    if (!teacherToken || !selectedSession || !stats || generatingReport) return;
+    // Reuse saved Firestore report when underlying session stats & doubts have not changed
+    if (
+      reportDoc &&
+      reportDoc.sessionId === selectedSession.id &&
+      reportDoc.statsSnapshot.participantCount === stats.participantCount &&
+      reportDoc.statsSnapshot.averageScore === stats.averageScore &&
+      reportDoc.statsSnapshot.totalDoubts === stats.totalDoubts &&
+      reportDoc.statsSnapshot.questionCount === stats.questionCount &&
+      !reportError
+    ) {
+      setActionBanner({
+        kind: 'success',
+        text: 'AI report is already up to date for the current responses and doubts — reused saved report.',
+      });
+      return;
+    }
     setGeneratingReport(true);
     setReportError(null);
     try {
@@ -628,7 +658,22 @@ export function TeacherPage() {
   };
 
   const handleGenerateComparisonVerdict = async () => {
-    if (!teacherToken || !parentCompSession || !parentCompStats || !followUpCompStats) return;
+    if (!teacherToken || !parentCompSession || !parentCompStats || !followUpCompStats || loadingVerdict) return;
+    // Reuse saved comparison verdict when both cohorts have unchanged response counts
+    if (
+      savedComparison &&
+      savedComparison.parentSessionId === parentCompId &&
+      savedComparison.followUpSessionId === followUpCompId &&
+      savedComparison.parentResponseCount === parentCompStats.participantCount &&
+      savedComparison.followUpResponseCount === followUpCompStats.participantCount &&
+      !comparisonError
+    ) {
+      setActionBanner({
+        kind: 'success',
+        text: 'Recovery comparison verdict is already up to date — reused saved analysis.',
+      });
+      return;
+    }
     setLoadingVerdict(true);
     setComparisonError(null);
     try {

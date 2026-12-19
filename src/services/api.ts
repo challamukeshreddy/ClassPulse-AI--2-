@@ -11,19 +11,52 @@ import type {
   SemanticDoubtCluster,
 } from '../types/classpulse';
 
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly retryable?: boolean;
+  readonly quotaExhausted?: boolean;
+  readonly retryAfterSeconds?: number;
+
+  constructor(params: {
+    message: string;
+    status: number;
+    code?: string;
+    retryable?: boolean;
+    quotaExhausted?: boolean;
+    retryAfterSeconds?: number;
+  }) {
+    super(params.message);
+    this.name = 'ApiRequestError';
+    this.status = params.status;
+    this.code = params.code;
+    this.retryable = params.retryable;
+    this.quotaExhausted = params.quotaExhausted;
+    this.retryAfterSeconds = params.retryAfterSeconds;
+  }
+}
+
 async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   let payload: unknown;
   try {
     payload = await response.json();
   } catch {
-    throw new Error(`Request failed (${response.status}). Please try again.`);
+    throw new ApiRequestError({
+      message: `Request failed (${response.status}). Please try again.`,
+      status: response.status,
+    });
   }
   if (!response.ok) {
-    const errMsg =
-      typeof payload === 'object' && payload !== null && 'error' in payload
-        ? String((payload as { error: unknown }).error)
-        : `Request failed (${response.status}).`;
-    throw new Error(errMsg);
+    const body = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {};
+    const errMsg = typeof body.error === 'string' ? body.error : `Request failed (${response.status}).`;
+    throw new ApiRequestError({
+      message: errMsg,
+      status: response.status,
+      code: typeof body.code === 'string' ? body.code : undefined,
+      retryable: typeof body.retryable === 'boolean' ? body.retryable : undefined,
+      quotaExhausted: typeof body.quotaExhausted === 'boolean' ? body.quotaExhausted : undefined,
+      retryAfterSeconds: typeof body.retryAfterSeconds === 'number' ? body.retryAfterSeconds : undefined,
+    });
   }
   return payload as T;
 }
@@ -83,11 +116,14 @@ export async function generateQuizApi(
     learningMaterial?: string;
     isFollowUp?: boolean;
     previousConcepts?: string[];
+    forceRegenerate?: boolean;
   }
 ): Promise<{
   publicQuestions: PublicQuestion[];
   answerKeys: AnswerKeyEntry[];
   encryptedAnswerKey: string;
+  cacheHit?: boolean;
+  deduped?: boolean;
 }> {
   const res = await fetch('/api/ai/generate-quiz', {
     method: 'POST',
@@ -202,10 +238,23 @@ export async function cleanDoubtApi(params: {
   return parseJsonOrThrow(res);
 }
 
+export async function cleanDoubtBatchApi(params: {
+  topic: string;
+  rawDoubts: string[];
+}): Promise<{ results: CleanedDoubtResult[] }> {
+  const res = await fetch('/api/ai/clean-doubts-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
+
 export async function groupDoubtsApi(
   teacherToken: string,
   params: {
     topic: string;
+    forceRefresh?: boolean;
     doubts: {
       englishVersion: string;
       language?: string;
@@ -218,6 +267,8 @@ export async function groupDoubtsApi(
   suppressedDoubtCount: number;
   totalDoubtsAnalyzed: number;
   generatedAt: string;
+  cacheHit?: boolean;
+  deduped?: boolean;
 }> {
   const res = await fetch('/api/ai/group-doubts', {
     method: 'POST',
@@ -232,6 +283,7 @@ export async function analyzeSessionApi(
   params: {
     topic: string;
     subject?: string;
+    forceRefresh?: boolean;
     stats: {
       questionCount?: number;
       participantCount: number;
@@ -259,7 +311,7 @@ export async function analyzeSessionApi(
     }[];
     groupedDoubts?: SemanticDoubtCluster[];
   }
-): Promise<{ report: AiTeacherReport; generatedAt: string }> {
+): Promise<{ report: AiTeacherReport; generatedAt: string; cacheHit?: boolean; deduped?: boolean }> {
   const res = await fetch('/api/ai/analyze-session', {
     method: 'POST',
     headers: authHeaders(teacherToken),
@@ -272,6 +324,7 @@ export async function compareSessionsApi(
   teacherToken: string,
   params: {
     topic: string;
+    forceRefresh?: boolean;
     parentStats: {
       participantCount: number;
       averageScorePercent: number;
@@ -283,7 +336,7 @@ export async function compareSessionsApi(
       questionStats: { label: string; conceptTag: string; accuracyPercent: number }[];
     };
   }
-): Promise<{ verdict: string; summary: string; generatedAt: string }> {
+): Promise<{ verdict: string; summary: string; generatedAt: string; cacheHit?: boolean; deduped?: boolean }> {
   const res = await fetch('/api/ai/compare-sessions', {
     method: 'POST',
     headers: authHeaders(teacherToken),

@@ -11,6 +11,7 @@ export const generateQuizRequestSchema = z.object({
   learningMaterial: z.string().trim().max(5000).optional().default(''),
   isFollowUp: z.boolean().optional().default(false),
   previousConcepts: z.array(z.string().max(100)).max(10).optional().default([]),
+  forceRegenerate: z.boolean().optional().default(false),
 });
 
 export const generatedQuestionSchema = z.object({
@@ -31,6 +32,25 @@ export const cleanDoubtRequestSchema = z.object({
   topic: z.string().trim().min(1).max(160),
 });
 
+export const cleanDoubtBatchRequestSchema = z.object({
+  topic: z.string().trim().min(1).max(160),
+  rawDoubts: z.array(z.string().trim().min(3).max(1200)).min(1).max(10),
+});
+
+export const cleanedDoubtBatchResponseSchema = z.object({
+  results: z.array(
+    z.object({
+      index: z.number().int().min(0),
+      cleanedDoubt: z.string().trim().min(1).max(1000),
+      englishVersion: z.string().trim().min(1).max(1000),
+      language: z.string().trim().min(1).max(40),
+      redactedSomething: z.boolean(),
+      unsure: z.boolean(),
+      concept: z.string().trim().min(2).max(80),
+    })
+  ).min(1).max(10),
+});
+
 export const cleanedDoubtResponseSchema = z.object({
   cleanedDoubt: z.string().trim().min(1).max(1000),
   englishVersion: z.string().trim().min(1).max(1000),
@@ -42,6 +62,7 @@ export const cleanedDoubtResponseSchema = z.object({
 
 export const groupDoubtsRequestSchema = z.object({
   topic: z.string().trim().min(1).max(160),
+  forceRefresh: z.boolean().optional().default(false),
   doubts: z
     .array(
       z.object({
@@ -68,6 +89,7 @@ export const groupDoubtsResponseSchema = z.object({
 
 export const analyzeSessionRequestSchema = z.object({
   topic: z.string().trim().min(1).max(160),
+  forceRefresh: z.boolean().optional().default(false),
   subject: z.string().trim().max(120).optional().default(''),
   stats: z.object({
     questionCount: z.number().int().min(1).max(10).optional().default(5),
@@ -161,6 +183,7 @@ export const aiReportResponseSchema = z.object({
 
 export const compareSessionsRequestSchema = z.object({
   topic: z.string().trim().min(1).max(160),
+  forceRefresh: z.boolean().optional().default(false),
   parentStats: z.object({
     participantCount: z.number().int().min(0),
     averageScorePercent: z.number().min(0).max(100),

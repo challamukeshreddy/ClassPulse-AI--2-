@@ -34,13 +34,17 @@ import {
 import {
   analyzeSession,
   cleanDoubt,
+  cleanDoubtBatch,
   compareSessionResults,
+  GeminiApiError,
+  geminiManager,
   generateQuiz,
   groupDoubts,
 } from './server/gemini.ts';
 import {
   analyzeSessionRequestSchema,
   checkAnswerRequestSchema,
+  cleanDoubtBatchRequestSchema,
   cleanDoubtRequestSchema,
   compareSessionsRequestSchema,
   generateQuizRequestSchema,
@@ -304,7 +308,34 @@ async function startServer() {
     }
   });
 
-  // --- Gemini Call 1: Generate 5 MCQs (teacher protected) ---
+  function sendGeminiError(res: express.Response, err: unknown, fallbackMessage: string) {
+    if (err instanceof GeminiApiError) {
+      if (err.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(err.retryAfterSeconds));
+      }
+      res.status(err.statusCode).json({
+        error: err.message,
+        code: err.kind,
+        retryable: err.retryable,
+        quotaExhausted: err.quotaExhausted,
+        ...(err.retryAfterSeconds ? { retryAfterSeconds: err.retryAfterSeconds } : {}),
+      });
+      return;
+    }
+    res.status(502).json({
+      error: err instanceof Error ? err.message : fallbackMessage,
+      code: 'provider_error',
+      retryable: true,
+      quotaExhausted: false,
+    });
+  }
+
+  // Lightweight privacy-safe Gemini telemetry (teacher-protected, zero keys or raw doubts)
+  app.get('/api/ai/metrics', requireTeacherAuth, (_req, res) => {
+    res.json(geminiManager.getMetrics());
+  });
+
+  // --- Gemini Call 1: Generate N MCQs in a single cached structured request (teacher protected) ---
   app.post('/api/ai/generate-quiz', requireTeacherAuth, async (req, res) => {
     const parsed = generateQuizRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -330,15 +361,15 @@ async function startServer() {
         publicQuestions,
         answerKeys,
         encryptedAnswerKey,
+        cacheHit: generated.cacheHit,
+        deduped: generated.deduped,
       });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Quiz generation failed. Please retry.',
-      });
+      sendGeminiError(res, err, 'Quiz generation failed. Please retry.');
     }
   });
 
-  // --- Gemini Call 2: Clean & translate anonymous student doubt ---
+  // --- Gemini Call 2: Clean & translate anonymous student doubt (micro-batched + cached) ---
   app.post('/api/ai/clean-doubt', async (req, res) => {
     const parsed = cleanDoubtRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -349,9 +380,30 @@ async function startServer() {
       const cleaned = await cleanDoubt(parsed.data);
       res.json(cleaned);
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Doubt privacy cleanup failed. Raw text was NOT saved. Please retry.',
-      });
+      sendGeminiError(
+        res,
+        err,
+        'Doubt privacy cleanup failed. Raw text was NOT saved. Please retry.'
+      );
+    }
+  });
+
+  // Explicit batch doubt cleanup (1..10 doubts in a single Gemini call)
+  app.post('/api/ai/clean-doubts-batch', async (req, res) => {
+    const parsed = cleanDoubtBatchRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please provide 1 to 10 valid doubts to process.' });
+      return;
+    }
+    try {
+      const results = await cleanDoubtBatch(parsed.data);
+      res.json({ results });
+    } catch (err) {
+      sendGeminiError(
+        res,
+        err,
+        'Batch doubt cleanup failed. Raw text was NOT saved. Please retry.'
+      );
     }
   });
 
@@ -376,11 +428,11 @@ async function startServer() {
         suppressedDoubtCount,
         totalDoubtsAnalyzed: parsed.data.doubts.length,
         generatedAt: new Date().toISOString(),
+        cacheHit: grouped.cacheHit,
+        deduped: grouped.deduped,
       });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Semantic doubt grouping failed. Please retry.',
-      });
+      sendGeminiError(res, err, 'Semantic doubt grouping failed. Please retry.');
     }
   });
 
@@ -392,19 +444,19 @@ async function startServer() {
       return;
     }
     try {
-      const report = await analyzeSession(parsed.data);
+      const { report, cacheHit, deduped } = await analyzeSession(parsed.data);
       res.json({
         report,
         generatedAt: new Date().toISOString(),
+        cacheHit,
+        deduped,
       });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'AI report generation failed. Please retry.',
-      });
+      sendGeminiError(res, err, 'AI report generation failed. Please retry.');
     }
   });
 
-  // --- Gemini Call 4: Learning Recovery Loop comparison verdict ---
+  // --- Gemini Call 5: Learning Recovery Loop comparison verdict ---
   app.post('/api/ai/compare-sessions', requireTeacherAuth, async (req, res) => {
     const parsed = compareSessionsRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -414,13 +466,14 @@ async function startServer() {
     try {
       const result = await compareSessionResults(parsed.data);
       res.json({
-        ...result,
+        verdict: result.verdict,
+        summary: result.summary,
         generatedAt: new Date().toISOString(),
+        cacheHit: result.cacheHit,
+        deduped: result.deduped,
       });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Comparison verdict generation failed. Please retry.',
-      });
+      sendGeminiError(res, err, 'Comparison verdict generation failed. Please retry.');
     }
   });
 

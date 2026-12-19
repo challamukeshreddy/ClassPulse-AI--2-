@@ -1,6 +1,12 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { RefreshCw, AlertCircle, X, Sparkles } from 'lucide-react';
 import { DEFAULT_DOUBT_DURATION_HOURS } from '../utils/analytics';
+
+const LOADING_PHASES = [
+  'Generating your quiz...',
+  'Preparing questions...',
+  'Validating questions...',
+];
 
 interface SessionCreatorProps {
   title?: string;
@@ -53,9 +59,24 @@ export function SessionCreator({
   const [doubtDurationHours, setDoubtDurationHours] = useState(initialDoubtDurationHours);
   const [learningMaterial, setLearningMaterial] = useState(initialMaterial);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [loadingPhaseIdx, setLoadingPhaseIdx] = useState(0);
+
+  useEffect(() => {
+    if (!loading) {
+      setLoadingPhaseIdx(0);
+      return;
+    }
+    const t1 = window.setTimeout(() => setLoadingPhaseIdx(1), 2200);
+    const t2 = window.setTimeout(() => setLoadingPhaseIdx(2), 5200);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [loading]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     const s = subject.trim();
     const t = topic.trim();
     if (s.length < 2) {
@@ -218,7 +239,7 @@ export function SessionCreator({
               {loading ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  Generating {questionCount} MCQs…
+                  {LOADING_PHASES[loadingPhaseIdx]}
                 </>
               ) : (
                 <>
