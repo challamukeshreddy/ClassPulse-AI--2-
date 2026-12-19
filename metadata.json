@@ -1,0 +1,6 @@
+{
+  "name": "ClassPulse AI",
+  "description": "Teach. Play. Understand. Improve. Real-time classroom feedback with anonymous quizzes, bilingual doubt cleanup, Privacy Guard, and the Learning Recovery Loop.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

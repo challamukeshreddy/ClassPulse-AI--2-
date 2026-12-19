@@ -1,0 +1,125 @@
+{
+  "entities": {
+    "Session": {
+      "title": "Session",
+      "description": "A classroom feedback session created by a teacher with public quiz questions (no answers exposed) and an AES-GCM encrypted answer key.",
+      "type": "object",
+      "properties": {
+        "subject": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "learningMaterial": { "type": "string", "maxLength": 5000 },
+        "status": { "type": "string", "enum": ["draft", "active", "completed"] },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 },
+        "questionSet": { "type": "array" },
+        "encryptedAnswerKey": { "type": "string", "maxLength": 16000 },
+        "questionCount": { "type": "integer" },
+        "parentSessionId": { "type": "string", "maxLength": 128 },
+        "isDemo": { "type": "boolean" }
+      },
+      "required": ["subject", "topic", "status", "createdAt", "updatedAt", "questionSet", "encryptedAnswerKey", "questionCount", "isDemo"]
+    },
+    "QuizResponse": {
+      "title": "QuizResponse",
+      "description": "An anonymous student quiz submission containing answers, server-graded score, confidence ratings, coarse 10-minute timestamp, and hashed session token.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "answers": { "type": "array" },
+        "correctFlags": { "type": "array" },
+        "score": { "type": "integer" },
+        "confidenceRatings": { "type": "array" },
+        "submittedAt": { "type": "string", "maxLength": 40 },
+        "anonymousSessionTokenHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "isDemo": { "type": "boolean" }
+      },
+      "required": ["sessionId", "answers", "correctFlags", "score", "confidenceRatings", "submittedAt", "anonymousSessionTokenHash", "isDemo"]
+    },
+    "Doubt": {
+      "title": "Doubt",
+      "description": "A privacy-cleaned anonymous student doubt. Raw text is never stored.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "cleanedDoubt": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "englishVersion": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "language": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "redactedSomething": { "type": "boolean" },
+        "unsure": { "type": "boolean" },
+        "topicTag": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "clusterId": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-z0-9\\-]+$" },
+        "upvoteCount": { "type": "integer" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "isDemo": { "type": "boolean" }
+      },
+      "required": ["sessionId", "cleanedDoubt", "englishVersion", "language", "redactedSomething", "unsure", "topicTag", "clusterId", "upvoteCount", "createdAt", "isDemo"]
+    },
+    "Vote": {
+      "title": "Vote",
+      "description": "A pseudonymous upvote deduplication record keyed by sessionId_doubtId_voteTokenHash.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "doubtId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "voteTokenHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "isDemo": { "type": "boolean" }
+      },
+      "required": ["sessionId", "doubtId", "voteTokenHash", "createdAt", "isDemo"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "A structured AI teacher report generated from calculated stats and privacy-filtered doubts.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "generatedReport": { "type": "object" },
+        "statsSnapshot": { "type": "object" },
+        "generatedAt": { "type": "string", "maxLength": 40 },
+        "isDemo": { "type": "boolean" }
+      },
+      "required": ["sessionId", "generatedReport", "statsSnapshot", "generatedAt", "isDemo"]
+    },
+    "Comparison": {
+      "title": "Comparison",
+      "description": "Saved Learning Recovery Loop comparison verdict between a parent session and a follow-up session.",
+      "type": "object",
+      "properties": {
+        "parentSessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "followUpSessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "verdict": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "summary": { "type": "string", "maxLength": 1200 },
+        "parentResponseCount": { "type": "integer" },
+        "followUpResponseCount": { "type": "integer" },
+        "generatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["parentSessionId", "followUpSessionId", "verdict", "parentResponseCount", "followUpResponseCount", "generatedAt"]
+    }
+  },
+  "firestore": {
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/Session" },
+      "description": "Classroom quiz sessions with public question text only and encrypted answer keys."
+    },
+    "/responses/{responseId}": {
+      "schema": { "$ref": "#/entities/QuizResponse" },
+      "description": "Anonymous student quiz responses (immutable after creation, keyed by sessionId_tokenHash)."
+    },
+    "/doubts/{doubtId}": {
+      "schema": { "$ref": "#/entities/Doubt" },
+      "description": "Privacy-cleaned student doubts (raw text never persisted)."
+    },
+    "/votes/{voteId}": {
+      "schema": { "$ref": "#/entities/Vote" },
+      "description": "Deduplicated pseudonymous doubt upvotes."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Generated Gemini teacher insight reports."
+    },
+    "/comparisons/{comparisonId}": {
+      "schema": { "$ref": "#/entities/Comparison" },
+      "description": "Saved Learning Recovery Loop session comparison verdicts."
+    }
+  }
+}

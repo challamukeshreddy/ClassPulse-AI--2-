@@ -1,0 +1,244 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Validation Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidVoteDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 320 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHex64(val) {
+      return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidClusterSlug(val) {
+      return val is string && val.size() >= 1 && val.size() <= 80 && val.matches('^[a-z0-9\\-]+$');
+    }
+
+    function isValidTimestampStr(val) {
+      return val is string && val.size() >= 10 && val.size() <= 40;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidSession(data) {
+      return data.keys().hasAll([
+          'subject', 'topic', 'status', 'createdAt', 'updatedAt',
+          'questionSet', 'encryptedAnswerKey', 'questionCount', 'isDemo'
+        ])
+        && data.keys().hasOnly([
+          'subject', 'topic', 'learningMaterial', 'status', 'createdAt', 'updatedAt',
+          'questionSet', 'encryptedAnswerKey', 'questionCount', 'parentSessionId', 'isDemo'
+        ])
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 120
+        && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 160
+        && (!('learningMaterial' in data) || (data.learningMaterial is string && data.learningMaterial.size() <= 5000))
+        && data.status in ['draft', 'active', 'completed']
+        && isValidTimestampStr(data.createdAt)
+        && isValidTimestampStr(data.updatedAt)
+        && data.questionSet is list && data.questionSet.size() >= 1 && data.questionSet.size() <= 5
+        && data.encryptedAnswerKey is string && data.encryptedAnswerKey.size() >= 16 && data.encryptedAnswerKey.size() <= 16000
+        && data.questionCount is int && data.questionCount >= 1 && data.questionCount <= 5
+        && (!('parentSessionId' in data) || data.parentSessionId == null || isValidId(data.parentSessionId))
+        && data.isDemo is bool;
+    }
+
+    function isValidResponse(data) {
+      return data.keys().hasAll([
+          'sessionId', 'answers', 'correctFlags', 'score',
+          'confidenceRatings', 'submittedAt', 'anonymousSessionTokenHash', 'isDemo'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'answers', 'correctFlags', 'score',
+          'confidenceRatings', 'submittedAt', 'anonymousSessionTokenHash', 'isDemo'
+        ])
+        && isValidId(data.sessionId)
+        && data.answers is list && data.answers.size() == 5 && data.answers[0] is int
+        && data.correctFlags is list && data.correctFlags.size() == 5 && data.correctFlags[0] is bool
+        && data.score is int && data.score >= 0 && data.score <= 5
+        && data.confidenceRatings is list && data.confidenceRatings.size() == 5 && data.confidenceRatings[0] is string
+        && isValidTimestampStr(data.submittedAt)
+        && isValidHex64(data.anonymousSessionTokenHash)
+        && data.isDemo is bool;
+    }
+
+    function isValidDoubt(data) {
+      return data.keys().hasAll([
+          'sessionId', 'cleanedDoubt', 'englishVersion', 'language',
+          'redactedSomething', 'unsure', 'topicTag', 'clusterId',
+          'upvoteCount', 'createdAt', 'isDemo'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'cleanedDoubt', 'englishVersion', 'language',
+          'redactedSomething', 'unsure', 'topicTag', 'clusterId',
+          'upvoteCount', 'createdAt', 'isDemo'
+        ])
+        && isValidId(data.sessionId)
+        && data.cleanedDoubt is string && data.cleanedDoubt.size() >= 1 && data.cleanedDoubt.size() <= 1000
+        && data.englishVersion is string && data.englishVersion.size() >= 1 && data.englishVersion.size() <= 1000
+        && data.language is string && data.language.size() >= 1 && data.language.size() <= 40
+        && data.redactedSomething is bool
+        && data.unsure is bool
+        && data.topicTag is string && data.topicTag.size() >= 1 && data.topicTag.size() <= 80
+        && isValidClusterSlug(data.clusterId)
+        && data.upvoteCount is int && data.upvoteCount >= 0 && data.upvoteCount <= 100000
+        && isValidTimestampStr(data.createdAt)
+        && data.isDemo is bool;
+    }
+
+    function isValidVote(data) {
+      return data.keys().hasAll(['sessionId', 'doubtId', 'voteTokenHash', 'createdAt', 'isDemo'])
+        && data.keys().hasOnly(['sessionId', 'doubtId', 'voteTokenHash', 'createdAt', 'isDemo'])
+        && isValidId(data.sessionId)
+        && isValidId(data.doubtId)
+        && isValidHex64(data.voteTokenHash)
+        && isValidTimestampStr(data.createdAt)
+        && data.isDemo is bool;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll(['sessionId', 'generatedReport', 'statsSnapshot', 'generatedAt', 'isDemo'])
+        && data.keys().hasOnly(['sessionId', 'generatedReport', 'statsSnapshot', 'generatedAt', 'isDemo'])
+        && isValidId(data.sessionId)
+        && data.generatedReport is map
+        && data.statsSnapshot is map
+        && isValidTimestampStr(data.generatedAt)
+        && data.isDemo is bool;
+    }
+
+    function isValidComparison(data) {
+      return data.keys().hasAll([
+          'parentSessionId', 'followUpSessionId', 'verdict',
+          'parentResponseCount', 'followUpResponseCount', 'generatedAt'
+        ])
+        && data.keys().hasOnly([
+          'parentSessionId', 'followUpSessionId', 'verdict', 'summary',
+          'parentResponseCount', 'followUpResponseCount', 'generatedAt'
+        ])
+        && isValidId(data.parentSessionId)
+        && isValidId(data.followUpSessionId)
+        && data.verdict is string && data.verdict.size() >= 1 && data.verdict.size() <= 600
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 1200))
+        && data.parentResponseCount is int && data.parentResponseCount >= 0 && data.parentResponseCount <= 100000
+        && data.followUpResponseCount is int && data.followUpResponseCount >= 0 && data.followUpResponseCount <= 100000
+        && isValidTimestampStr(data.generatedAt);
+    }
+
+    // Connection health check doc
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Classroom sessions: public read (no PII, answer keys are AES-GCM encrypted)
+    match /sessions/{sessionId} {
+      allow get: if isValidId(sessionId);
+      allow list: if resource.data.status in ['draft', 'active', 'completed'];
+      allow create: if isValidId(sessionId) && isValidSession(incoming());
+      allow update: if isValidId(sessionId)
+        && isValidSession(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().isDemo == existing().isDemo
+        && (
+          // Action: Update draft questions/key before going live
+          (existing().status == 'draft' && incoming().status == 'draft'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['questionSet', 'encryptedAnswerKey', 'questionCount', 'updatedAt']))
+          // Action: Activate session (draft -> active)
+          || (existing().status == 'draft' && incoming().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'questionSet', 'encryptedAnswerKey', 'questionCount', 'updatedAt']))
+          // Action: Complete session (active -> completed)
+          || (existing().status == 'active' && incoming().status == 'completed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          // Action: Reopen completed session for live demo or extended quiz (completed -> active)
+          || (existing().status == 'completed' && incoming().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isValidId(sessionId) && existing().isDemo == true;
+    }
+
+    // Anonymous quiz responses: immutable once created, zero PII allowed
+    match /responses/{responseId} {
+      allow get: if isValidVoteDocId(responseId);
+      allow list: if isValidId(resource.data.sessionId);
+      allow create: if isValidVoteDocId(responseId)
+        && isValidResponse(incoming())
+        && responseId == (incoming().sessionId + '_' + incoming().anonymousSessionTokenHash)
+        && exists(/databases/$(database)/documents/sessions/$(incoming().sessionId));
+      allow update: if false;
+      allow delete: if isValidVoteDocId(responseId) && existing().isDemo == true;
+    }
+
+    // Cleaned student doubts: raw doubt text is never stored; updates only allow +1 upvoteCount
+    match /doubts/{doubtId} {
+      allow get: if isValidId(doubtId);
+      allow list: if isValidId(resource.data.sessionId);
+      allow create: if isValidId(doubtId)
+        && isValidDoubt(incoming())
+        && (incoming().isDemo == true || incoming().upvoteCount == 0)
+        && exists(/databases/$(database)/documents/sessions/$(incoming().sessionId));
+      allow update: if isValidId(doubtId)
+        && isValidDoubt(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['upvoteCount'])
+        && incoming().upvoteCount == existing().upvoteCount + 1;
+      allow delete: if isValidId(doubtId) && existing().isDemo == true;
+    }
+
+    // Deduplicated pseudonymous votes
+    match /votes/{voteId} {
+      allow get: if isValidVoteDocId(voteId);
+      allow list: if isValidId(resource.data.sessionId);
+      allow create: if isValidVoteDocId(voteId)
+        && isValidVote(incoming())
+        && voteId == (incoming().sessionId + '_' + incoming().doubtId + '_' + incoming().voteTokenHash)
+        && exists(/databases/$(database)/documents/doubts/$(incoming().doubtId))
+        && get(/databases/$(database)/documents/doubts/$(incoming().doubtId)).data.sessionId == incoming().sessionId;
+      allow update: if false;
+      allow delete: if isValidVoteDocId(voteId) && existing().isDemo == true;
+    }
+
+    // Generated AI reports
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId);
+      allow list: if isValidId(resource.data.sessionId);
+      allow create: if isValidId(reportId)
+        && isValidReport(incoming())
+        && exists(/databases/$(database)/documents/sessions/$(incoming().sessionId));
+      allow update: if isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['generatedReport', 'statsSnapshot', 'generatedAt']);
+      allow delete: if isValidId(reportId) && existing().isDemo == true;
+    }
+
+    // Learning Recovery Loop comparison verdicts
+    match /comparisons/{comparisonId} {
+      allow get: if isValidVoteDocId(comparisonId);
+      allow list: if isValidId(resource.data.parentSessionId);
+      allow create: if isValidVoteDocId(comparisonId) && isValidComparison(incoming());
+      allow update: if isValidVoteDocId(comparisonId)
+        && isValidComparison(incoming())
+        && incoming().parentSessionId == existing().parentSessionId
+        && incoming().followUpSessionId == existing().followUpSessionId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['verdict', 'summary', 'parentResponseCount', 'followUpResponseCount', 'generatedAt']);
+      allow delete: if false;
+    }
+  }
+}

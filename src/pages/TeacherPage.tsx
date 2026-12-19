@@ -1,0 +1,1298 @@
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
+import { QRCodeSVG } from 'qrcode.react';
+import {
+  Plus,
+  QrCode,
+  Copy,
+  Check,
+  RefreshCw,
+  AlertCircle,
+  Lock,
+  ExternalLink,
+  RotateCcw,
+  GitCompareArrows,
+  Play,
+  CheckCircle2,
+  Maximize2,
+  ShieldCheck,
+} from 'lucide-react';
+import {
+  createSessionDoc,
+  fetchSessionResponsesOnce,
+  getComparisonVerdict,
+  getSessionReport,
+  saveComparisonVerdict,
+  saveSessionReport,
+  setSessionStatus,
+  subscribeSessionDoubts,
+  subscribeSessionResponses,
+  subscribeSessions,
+  updateSessionDraftQuestions,
+} from '../firebase/firestoreService';
+import {
+  DEMO_FOLLOWUP_ID,
+  DEMO_SESSION_ID,
+  ensureDemoDataExists,
+  resetDemoData,
+} from '../firebase/demoSeed';
+import {
+  analyzeSessionApi,
+  compareSessionsApi,
+  generateQuizApi,
+  loginTeacher,
+  revealAnswerKeysApi,
+} from '../services/api';
+import {
+  buildRecoveryComparison,
+  calculateSessionStats,
+  formatCoarseTime,
+  getSafeDoubtsForReport,
+} from '../utils/analytics';
+import { PrivacyGuardPanel } from '../components/PrivacyGuardPanel';
+import { QuizCharts } from '../components/QuizCharts';
+import { AiReportView } from '../components/AiReportView';
+import { RecoveryComparison } from '../components/RecoveryComparison';
+import { QrProjectionModal } from '../components/QrProjectionModal';
+import { SessionCreator } from '../components/SessionCreator';
+import { QuestionReview } from '../components/QuestionReview';
+import type {
+  AnswerKeyEntry,
+  ComparisonDoc,
+  DoubtDoc,
+  PublicQuestion,
+  QuizResponseDoc,
+  ReportDoc,
+  SessionDoc,
+} from '../types/classpulse';
+
+type TeacherTab = 'sessions' | 'live' | 'report' | 'recovery';
+
+export function TeacherPage() {
+  // Teacher Bearer token is stored strictly in React memory (never localStorage)
+  const [teacherToken, setTeacherToken] = useState<string | null>(null);
+  const [demoNotice, setDemoNotice] = useState<string>('');
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<TeacherTab>('live');
+  const [sessions, setSessions] = useState<SessionDoc[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string>(DEMO_SESSION_ID);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+
+  // Real-time data for selected session
+  const [responses, setResponses] = useState<QuizResponseDoc[]>([]);
+  const [doubts, setDoubts] = useState<DoubtDoc[]>([]);
+  const [reportDoc, setReportDoc] = useState<ReportDoc | null>(null);
+  const [generatingReport, setGeneratingReport] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+
+  // Create session & quiz generation flow
+  const [showCreator, setShowCreator] = useState(false);
+  const [followUpParent, setFollowUpParent] = useState<SessionDoc | null>(null);
+  const [creatingQuiz, setCreatingQuiz] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  // Question review state
+  const [reviewSession, setReviewSession] = useState<SessionDoc | null>(null);
+  const [reviewQuestions, setReviewQuestions] = useState<PublicQuestion[]>([]);
+  const [reviewAnswerKeys, setReviewAnswerKeys] = useState<AnswerKeyEntry[]>([]);
+  const [regeneratingQuiz, setRegeneratingQuiz] = useState(false);
+  const [activatingSession, setActivatingSession] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+
+  // QR projection & copy state
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  // Demo reset & toast banner
+  const [confirmingDemoReset, setConfirmingDemoReset] = useState(false);
+  const [resettingDemo, setResettingDemo] = useState(false);
+  const [actionBanner, setActionBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+
+  // Learning Recovery Loop comparison state
+  const [parentCompId, setParentCompId] = useState<string>(DEMO_SESSION_ID);
+  const [followUpCompId, setFollowUpCompId] = useState<string>(DEMO_FOLLOWUP_ID);
+  const [parentCompResponses, setParentCompResponses] = useState<QuizResponseDoc[]>([]);
+  const [followUpCompResponses, setFollowUpCompResponses] = useState<QuizResponseDoc[]>([]);
+  const [savedComparison, setSavedComparison] = useState<ComparisonDoc | null>(null);
+  const [loadingVerdict, setLoadingVerdict] = useState(false);
+  const [comparisonError, setComparisonError] = useState<string | null>(null);
+
+  const selectedSession = useMemo(
+    () => sessions.find((s) => s.id === selectedSessionId) ?? sessions[0] ?? null,
+    [sessions, selectedSessionId]
+  );
+
+  const stats = useMemo(
+    () =>
+      selectedSession
+        ? calculateSessionStats(selectedSession.questionSet, responses, doubts)
+        : null,
+    [selectedSession, responses, doubts]
+  );
+
+  const parentCompSession = useMemo(
+    () => sessions.find((s) => s.id === parentCompId) ?? null,
+    [sessions, parentCompId]
+  );
+  const followUpCompSession = useMemo(
+    () => sessions.find((s) => s.id === followUpCompId) ?? null,
+    [sessions, followUpCompId]
+  );
+
+  const parentCompStats = useMemo(
+    () =>
+      parentCompSession
+        ? calculateSessionStats(parentCompSession.questionSet, parentCompResponses, [])
+        : null,
+    [parentCompSession, parentCompResponses]
+  );
+  const followUpCompStats = useMemo(
+    () =>
+      followUpCompSession
+        ? calculateSessionStats(followUpCompSession.questionSet, followUpCompResponses, [])
+        : null,
+    [followUpCompSession, followUpCompResponses]
+  );
+
+  const comparisonPoints = useMemo(
+    () =>
+      parentCompStats && followUpCompStats
+        ? buildRecoveryComparison(parentCompStats, followUpCompStats)
+        : [],
+    [parentCompStats, followUpCompStats]
+  );
+
+  const joinUrl = useMemo(() => {
+    if (!selectedSession) return '';
+    return `${window.location.origin}/s/${selectedSession.id}`;
+  }, [selectedSession]);
+
+  // Seed demo data once after login (never duplicates) and subscribe to sessions
+  useEffect(() => {
+    if (!teacherToken) return;
+    let active = true;
+    setSessionsLoading(true);
+    setSessionsError(null);
+
+    ensureDemoDataExists(teacherToken)
+      .then((seeded) => {
+        if (active && seeded) {
+          setActionBanner({
+            kind: 'success',
+            text: 'Loaded DEMO DATA (Data Structures — Recursion) with 25 simulated quiz responses and 30 mixed English/Telugu doubts.',
+          });
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setSessionsError(err instanceof Error ? err.message : 'Unable to initialize Firestore demo data.');
+      });
+
+    const unsub = subscribeSessions(
+      (list) => {
+        setSessions(list);
+        setSessionsLoading(false);
+        if (list.length > 0 && !list.some((s) => s.id === selectedSessionId)) {
+          setSelectedSessionId(list[0].id);
+        }
+      },
+      (err) => {
+        setSessionsError(err.message);
+        setSessionsLoading(false);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [teacherToken]);
+
+  // Subscribe to real-time responses & doubts for the active session
+  useEffect(() => {
+    if (!teacherToken || !selectedSession?.id) {
+      setResponses([]);
+      setDoubts([]);
+      return;
+    }
+
+    const unsubResp = subscribeSessionResponses(selectedSession.id, setResponses, (err) =>
+      setActionBanner({ kind: 'error', text: err.message })
+    );
+    const unsubDoubts = subscribeSessionDoubts(selectedSession.id, setDoubts, (err) =>
+      setActionBanner({ kind: 'error', text: err.message })
+    );
+
+    setReportDoc(null);
+    setReportError(null);
+    getSessionReport(selectedSession.id)
+      .then(setReportDoc)
+      .catch(() => {
+        // Leave report empty if fetch fails
+      });
+
+    return () => {
+      unsubResp();
+      unsubDoubts();
+    };
+  }, [teacherToken, selectedSession?.id]);
+
+  // Load comparison datasets when Recovery Loop tab is active
+  useEffect(() => {
+    if (!teacherToken || activeTab !== 'recovery') return;
+    if (!parentCompId || !followUpCompId) return;
+
+    let active = true;
+    Promise.all([
+      fetchSessionResponsesOnce(parentCompId),
+      fetchSessionResponsesOnce(followUpCompId),
+      getComparisonVerdict(parentCompId, followUpCompId),
+    ])
+      .then(([pResp, fResp, saved]) => {
+        if (!active) return;
+        setParentCompResponses(pResp);
+        setFollowUpCompResponses(fResp);
+        setSavedComparison(saved);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setComparisonError(err instanceof Error ? err.message : 'Unable to load comparison data.');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [teacherToken, activeTab, parentCompId, followUpCompId]);
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setLoginLoading(true);
+    setLoginError(null);
+    try {
+      const res = await loginTeacher(passcodeInput.trim());
+      setTeacherToken(res.token);
+      setDemoNotice(res.demoNotice);
+      setPasscodeInput('');
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Login failed.');
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleCreateSession = async (values: {
+    subject: string;
+    topic: string;
+    learningMaterial: string;
+  }) => {
+    if (!teacherToken) return;
+    setCreatingQuiz(true);
+    setCreateError(null);
+    try {
+      const generated = await generateQuizApi(teacherToken, {
+        subject: values.subject,
+        topic: values.topic,
+        learningMaterial: values.learningMaterial,
+        isFollowUp: Boolean(followUpParent),
+        previousConcepts: followUpParent
+          ? followUpParent.questionSet.map((q) => q.conceptTag)
+          : [],
+      });
+
+      const created = await createSessionDoc({
+        subject: values.subject,
+        topic: values.topic,
+        learningMaterial: values.learningMaterial,
+        status: 'draft',
+        questionSet: generated.publicQuestions,
+        encryptedAnswerKey: generated.encryptedAnswerKey,
+        parentSessionId: followUpParent?.id ?? null,
+        isDemo: false,
+      });
+
+      setReviewSession(created);
+      setReviewQuestions(generated.publicQuestions);
+      setReviewAnswerKeys(generated.answerKeys);
+      setSelectedSessionId(created.id);
+      setShowCreator(false);
+      setFollowUpParent(null);
+      setReviewError(null);
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : 'Could not create session. Please retry.');
+    } finally {
+      setCreatingQuiz(false);
+    }
+  };
+
+  const handleOpenDraftReview = async (s: SessionDoc) => {
+    if (!teacherToken) return;
+    setReviewError(null);
+    try {
+      const { keys } = await revealAnswerKeysApi(teacherToken, s.encryptedAnswerKey);
+      setReviewSession(s);
+      setReviewQuestions(s.questionSet);
+      setReviewAnswerKeys(keys);
+    } catch (err) {
+      setActionBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not decrypt draft answer key.',
+      });
+    }
+  };
+
+  const handleRegenerateReview = async () => {
+    if (!teacherToken || !reviewSession) return;
+    setRegeneratingQuiz(true);
+    setReviewError(null);
+    try {
+      const generated = await generateQuizApi(teacherToken, {
+        subject: reviewSession.subject,
+        topic: reviewSession.topic,
+        learningMaterial: reviewSession.learningMaterial,
+        isFollowUp: Boolean(reviewSession.parentSessionId),
+      });
+      await updateSessionDraftQuestions(
+        reviewSession.id,
+        generated.publicQuestions,
+        generated.encryptedAnswerKey,
+        false
+      );
+      setReviewQuestions(generated.publicQuestions);
+      setReviewAnswerKeys(generated.answerKeys);
+      setReviewSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              questionSet: generated.publicQuestions,
+              encryptedAnswerKey: generated.encryptedAnswerKey,
+            }
+          : prev
+      );
+    } catch (err) {
+      setReviewError(err instanceof Error ? err.message : 'Regeneration failed. Please retry.');
+    } finally {
+      setRegeneratingQuiz(false);
+    }
+  };
+
+  const handleApproveAndLaunch = async () => {
+    if (!reviewSession) return;
+    setActivatingSession(true);
+    setReviewError(null);
+    try {
+      await updateSessionDraftQuestions(
+        reviewSession.id,
+        reviewQuestions,
+        reviewSession.encryptedAnswerKey,
+        true
+      );
+      setSelectedSessionId(reviewSession.id);
+      if (reviewSession.parentSessionId) {
+        setParentCompId(reviewSession.parentSessionId);
+        setFollowUpCompId(reviewSession.id);
+      }
+      setReviewSession(null);
+      setActiveTab('live');
+      setShowQrModal(true);
+      setActionBanner({
+        kind: 'success',
+        text: `Session "${reviewSession.topic}" is now live. Project the QR code for students to join.`,
+      });
+    } catch (err) {
+      setReviewError(err instanceof Error ? err.message : 'Could not activate session.');
+    } finally {
+      setActivatingSession(false);
+    }
+  };
+
+  const handleToggleStatus = async (status: 'active' | 'completed') => {
+    if (!selectedSession) return;
+    try {
+      await setSessionStatus(selectedSession.id, status);
+      setActionBanner({
+        kind: 'success',
+        text:
+          status === 'completed'
+            ? 'Session marked completed. You can now launch a follow-up quiz in the Learning Recovery Loop.'
+            : 'Session is active and accepting student responses.',
+      });
+    } catch (err) {
+      setActionBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Status update failed.' });
+    }
+  };
+
+  const handleGenerateReport = async () => {
+    if (!teacherToken || !selectedSession || !stats) return;
+    setGeneratingReport(true);
+    setReportError(null);
+    try {
+      // Only privacy-approved doubts (clusters >= 3) are sent to Gemini
+      const safeDoubts = getSafeDoubtsForReport(stats);
+      const { report, generatedAt } = await analyzeSessionApi(teacherToken, {
+        topic: selectedSession.topic,
+        subject: selectedSession.subject,
+        stats: {
+          participantCount: stats.participantCount,
+          averageScore: stats.averageScore,
+          averageScorePercent: stats.averageScorePercent,
+          scoreDistribution: stats.scoreDistribution.map((b) => ({
+            label: b.label,
+            count: b.count,
+          })),
+          questionStats: stats.questionStats.map((q) => ({
+            label: q.label,
+            conceptTag: q.conceptTag,
+            difficulty: q.difficulty,
+            accuracyPercent: q.accuracyPercent,
+            correctCount: q.correctCount,
+            totalCount: q.totalCount,
+          })),
+          hardestQuestionLabel: stats.hardestQuestion
+            ? `${stats.hardestQuestion.label} (${stats.hardestQuestion.conceptTag})`
+            : null,
+          totalDoubts: stats.totalDoubts,
+          suppressedClustersCount: stats.suppressedClustersCount,
+          suppressedDoubtsCount: stats.suppressedDoubtsCount,
+        },
+        doubts: safeDoubts.map((d) => ({
+          englishVersion: d.englishVersion,
+          language: d.language,
+          topicTag: d.topicTag,
+          upvoteCount: d.upvoteCount,
+        })),
+      });
+
+      const saved = await saveSessionReport({
+        sessionId: selectedSession.id,
+        report,
+        statsSnapshot: {
+          participantCount: stats.participantCount,
+          averageScore: stats.averageScore,
+          averageScorePercent: stats.averageScorePercent,
+          totalDoubts: stats.totalDoubts,
+        },
+        generatedAt,
+        isDemo: selectedSession.isDemo,
+      });
+
+      setReportDoc(saved);
+    } catch (err) {
+      setReportError(err instanceof Error ? err.message : 'Report generation failed. Please retry.');
+    } finally {
+      setGeneratingReport(false);
+    }
+  };
+
+  const handleGenerateComparisonVerdict = async () => {
+    if (!teacherToken || !parentCompSession || !parentCompStats || !followUpCompStats) return;
+    setLoadingVerdict(true);
+    setComparisonError(null);
+    try {
+      const res = await compareSessionsApi(teacherToken, {
+        topic: parentCompSession.topic,
+        parentStats: {
+          participantCount: parentCompStats.participantCount,
+          averageScorePercent: parentCompStats.averageScorePercent,
+          questionStats: parentCompStats.questionStats.map((q) => ({
+            label: q.label,
+            conceptTag: q.conceptTag,
+            accuracyPercent: q.accuracyPercent,
+          })),
+        },
+        followUpStats: {
+          participantCount: followUpCompStats.participantCount,
+          averageScorePercent: followUpCompStats.averageScorePercent,
+          questionStats: followUpCompStats.questionStats.map((q) => ({
+            label: q.label,
+            conceptTag: q.conceptTag,
+            accuracyPercent: q.accuracyPercent,
+          })),
+        },
+      });
+
+      const saved = await saveComparisonVerdict({
+        parentSessionId: parentCompId,
+        followUpSessionId: followUpCompId,
+        verdict: res.verdict,
+        summary: res.summary,
+        parentResponseCount: parentCompStats.participantCount,
+        followUpResponseCount: followUpCompStats.participantCount,
+        generatedAt: res.generatedAt,
+      });
+      setSavedComparison(saved);
+    } catch (err) {
+      setComparisonError(err instanceof Error ? err.message : 'Failed to generate verdict.');
+    } finally {
+      setLoadingVerdict(false);
+    }
+  };
+
+  const handleResetDemo = async () => {
+    if (!teacherToken) return;
+    setResettingDemo(true);
+    setConfirmingDemoReset(false);
+    try {
+      await resetDemoData(teacherToken);
+      setSelectedSessionId(DEMO_SESSION_ID);
+      setParentCompId(DEMO_SESSION_ID);
+      setFollowUpCompId(DEMO_FOLLOWUP_ID);
+      setActionBanner({
+        kind: 'success',
+        text: 'DEMO DATA reset cleanly to 25 Class 1 responses, 20 Class 2 responses, and 30 mixed doubts.',
+      });
+    } catch (err) {
+      setActionBanner({ kind: 'error', text: err instanceof Error ? err.message : 'Demo reset failed.' });
+    } finally {
+      setResettingDemo(false);
+    }
+  };
+
+  const handleCopyJoinUrl = async () => {
+    if (!joinUrl) return;
+    try {
+      await navigator.clipboard.writeText(joinUrl);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  // --- Teacher Passcode Gate ---
+  if (!teacherToken) {
+    return (
+      <div className="min-h-screen bg-[#F7F8FC] flex flex-col">
+        <header className="w-full max-w-6xl mx-auto px-6 h-16 flex items-center justify-between border-b border-slate-200/80">
+          <Link to="/" className="font-display text-lg font-extrabold text-slate-900 whitespace-nowrap">
+            ClassPulse AI
+          </Link>
+          <Link to="/" className="text-sm font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap">
+            Back to Home
+          </Link>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white border border-slate-200 rounded-2xl p-8">
+            <div className="w-11 h-11 rounded-xl bg-indigo-50 text-[#3152E0] flex items-center justify-center mb-4">
+              <Lock className="w-5 h-5" />
+            </div>
+            <h1 className="font-display text-2xl font-bold text-slate-900 mb-1">
+              Teacher Dashboard
+            </h1>
+            <p className="text-sm text-slate-600 mb-6">
+              Enter the teacher passcode to manage sessions, project QR codes, and generate Gemini reports.
+            </p>
+
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label htmlFor="teacher-passcode" className="block text-sm font-medium text-slate-800 mb-1.5">
+                  Passcode
+                </label>
+                <input
+                  id="teacher-passcode"
+                  type="password"
+                  value={passcodeInput}
+                  onChange={(e) => setPasscodeInput(e.target.value)}
+                  placeholder="Enter demo passcode (demo123)"
+                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#3152E0]/30 focus:border-[#3152E0]"
+                  autoFocus
+                  required
+                />
+              </div>
+
+              {loginError && (
+                <div role="alert" className="bg-rose-50 border border-rose-200 rounded-lg p-3 text-sm text-rose-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{loginError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={loginLoading}
+                className="w-full py-2.5 rounded-lg bg-[#3152E0] hover:bg-[#2541BA] disabled:opacity-60 text-white text-sm font-semibold pulse-transition"
+              >
+                {loginLoading ? 'Verifying…' : 'Unlock Dashboard'}
+              </button>
+            </form>
+
+            <p className="mt-5 pt-4 border-t border-slate-100 text-xs text-slate-500 leading-relaxed">
+              Demonstration gate: default demo passcode is <span className="font-mono font-semibold text-slate-700">demo123</span>. This is validated server-side for demo access and is not production-grade authentication.
+            </p>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  const activeSessions = sessions.filter((s) => s.status === 'active');
+  const completedSessions = sessions.filter((s) => s.status === 'completed');
+  const draftSessions = sessions.filter((s) => s.status === 'draft');
+
+  return (
+    <div className="min-h-screen bg-[#F7F8FC] flex flex-col">
+      {/* 3-Zone Top Bar Contract */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+          <Link to="/" className="font-display text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+            ClassPulse AI
+          </Link>
+
+          <nav aria-label="Dashboard sections" className="hidden md:flex items-center gap-6 text-sm font-medium">
+            {(
+              [
+                { id: 'sessions', label: 'Sessions' },
+                { id: 'live', label: 'Live Dashboard' },
+                { id: 'report', label: 'AI Report' },
+                { id: 'recovery', label: 'Recovery Loop' },
+              ] as { id: TeacherTab; label: string }[]
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setReviewSession(null);
+                  setActiveTab(tab.id);
+                }}
+                className={`py-5 border-b-2 pulse-transition whitespace-nowrap shrink-0 ${
+                  activeTab === tab.id && !reviewSession
+                    ? 'border-[#3152E0] text-[#3152E0]'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setFollowUpParent(null);
+                setCreateError(null);
+                setShowCreator(true);
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3152E0] hover:bg-[#2541BA] text-white text-sm font-medium pulse-transition whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              Start New Session
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Mobile tab bar */}
+      <div className="md:hidden bg-white border-b border-slate-200 px-4 py-2 flex items-center gap-1 overflow-x-auto">
+        {(
+          [
+            { id: 'sessions', label: 'Sessions' },
+            { id: 'live', label: 'Live' },
+            { id: 'report', label: 'AI Report' },
+            { id: 'recovery', label: 'Recovery' },
+          ] as { id: TeacherTab; label: string }[]
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => {
+              setReviewSession(null);
+              setActiveTab(tab.id);
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 ${
+              activeTab === tab.id && !reviewSession
+                ? 'bg-indigo-50 text-[#3152E0]'
+                : 'text-slate-600'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      <main className="flex-1 w-full max-w-7xl mx-auto px-6 py-8 space-y-6">
+        {actionBanner && (
+          <div
+            role={actionBanner.kind === 'error' ? 'alert' : 'status'}
+            className={`rounded-xl border px-4 py-3 text-sm flex items-center justify-between gap-4 ${
+              actionBanner.kind === 'error'
+                ? 'bg-rose-50 border-rose-200 text-rose-800'
+                : 'bg-teal-50 border-teal-200 text-teal-900'
+            }`}
+          >
+            <span>{actionBanner.text}</span>
+            <button
+              type="button"
+              onClick={() => setActionBanner(null)}
+              className="text-xs font-semibold underline whitespace-nowrap"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {sessionsError && (
+          <div role="alert" className="bg-rose-50 border border-rose-200 rounded-xl p-4 text-sm text-rose-800 flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{sessionsError}</span>
+          </div>
+        )}
+
+        {/* Question Review View (when reviewing newly generated or draft quiz) */}
+        {reviewSession && (
+          <QuestionReview
+            session={reviewSession}
+            questions={reviewQuestions}
+            answerKeys={reviewAnswerKeys}
+            regenerating={regeneratingQuiz}
+            activating={activatingSession}
+            error={reviewError}
+            onRegenerate={handleRegenerateReview}
+            onApproveAndLaunch={handleApproveAndLaunch}
+            onBack={() => setReviewSession(null)}
+          />
+        )}
+
+        {/* TAB 1: Sessions Directory */}
+        {!reviewSession && activeTab === 'sessions' && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  Classroom sessions
+                </h1>
+                <p className="text-sm text-slate-600 mt-0.5">
+                  {demoNotice || 'Select any session to inspect live charts, QR code, or launch a follow-up quiz.'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-3">
+                {confirmingDemoReset ? (
+                  <div className="flex items-center gap-2 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5 text-xs text-amber-900">
+                    <span>Reset all DEMO DATA?</span>
+                    <button
+                      type="button"
+                      onClick={handleResetDemo}
+                      disabled={resettingDemo}
+                      className="font-semibold underline text-amber-950 whitespace-nowrap"
+                    >
+                      Confirm
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingDemoReset(false)}
+                      className="text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingDemoReset(true)}
+                    disabled={resettingDemo}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 pulse-transition whitespace-nowrap"
+                  >
+                    <RotateCcw className={`w-3.5 h-3.5 ${resettingDemo ? 'animate-spin' : ''}`} />
+                    Reset Demo Data
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {sessionsLoading && sessions.length === 0 ? (
+              <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-sm text-slate-500">
+                <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-[#3152E0]" />
+                Loading sessions from Firestore…
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                {/* Active */}
+                <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+                  <h2 className="font-display text-sm font-bold text-slate-900 flex items-center justify-between">
+                    <span>Active sessions</span>
+                    <span className="font-mono text-xs text-teal-700">{activeSessions.length}</span>
+                  </h2>
+                  {activeSessions.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-4">No active sessions right now.</p>
+                  ) : (
+                    activeSessions.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSessionId(s.id);
+                          setActiveTab('live');
+                        }}
+                        className="w-full text-left rounded-xl border border-slate-200 hover:border-[#3152E0] p-4 pulse-transition bg-slate-50/40"
+                      >
+                        <p className="text-xs text-teal-700 font-medium">
+                          Active{s.isDemo ? ' · DEMO DATA' : ''}{s.parentSessionId ? ' · Follow-up' : ''}
+                        </p>
+                        <p className="font-display font-bold text-slate-900 mt-0.5">{s.topic}</p>
+                        <p className="text-xs text-slate-500 mt-1">
+                          {s.subject} · {formatCoarseTime(s.createdAt)}
+                        </p>
+                      </button>
+                    ))
+                  )}
+                </section>
+
+                {/* Completed */}
+                <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+                  <h2 className="font-display text-sm font-bold text-slate-900 flex items-center justify-between">
+                    <span>Previous sessions</span>
+                    <span className="font-mono text-xs text-slate-500">{completedSessions.length}</span>
+                  </h2>
+                  {completedSessions.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-4">No completed sessions yet.</p>
+                  ) : (
+                    completedSessions.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSessionId(s.id);
+                          setActiveTab('live');
+                        }}
+                        className="w-full text-left rounded-xl border border-slate-200 hover:border-[#3152E0] p-4 pulse-transition"
+                      >
+                        <p className="text-xs text-slate-500 font-medium">
+                          Completed{s.isDemo ? ' · DEMO DATA' : ''}{s.parentSessionId ? ' · Follow-up' : ''}
+                        </p>
+                        <p className="font-display font-bold text-slate-900 mt-0.5">{s.topic}</p>
+                        <p className="text-xs text-slate-500 mt-1">
+                          {s.subject} · {formatCoarseTime(s.createdAt)}
+                        </p>
+                      </button>
+                    ))
+                  )}
+                </section>
+
+                {/* Drafts */}
+                <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+                  <h2 className="font-display text-sm font-bold text-slate-900 flex items-center justify-between">
+                    <span>Drafts awaiting review</span>
+                    <span className="font-mono text-xs text-amber-700">{draftSessions.length}</span>
+                  </h2>
+                  {draftSessions.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-4">No drafts waiting for review.</p>
+                  ) : (
+                    draftSessions.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => handleOpenDraftReview(s)}
+                        className="w-full text-left rounded-xl border border-slate-200 hover:border-amber-400 p-4 pulse-transition"
+                      >
+                        <p className="text-xs text-amber-700 font-medium">Draft · Review questions</p>
+                        <p className="font-display font-bold text-slate-900 mt-0.5">{s.topic}</p>
+                        <p className="text-xs text-slate-500 mt-1">{s.subject}</p>
+                      </button>
+                    ))
+                  )}
+                </section>
+              </div>
+            )}
+
+            <PrivacyGuardPanel stats={stats} />
+          </div>
+        )}
+
+        {/* TAB 2: Live Teacher Dashboard */}
+        {!reviewSession && activeTab === 'live' && selectedSession && stats && (
+          <div className="space-y-6">
+            {/* Session Header & Switcher */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+              <div className="space-y-2 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                  <label htmlFor="session-switcher" className="sr-only">
+                    Select classroom session
+                  </label>
+                  <select
+                    id="session-switcher"
+                    value={selectedSession.id}
+                    onChange={(e) => setSelectedSessionId(e.target.value)}
+                    className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-[#3152E0]/30"
+                  >
+                    {sessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.topic} ({s.status}){s.isDemo ? ' — DEMO' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <span aria-hidden="true">·</span>
+                  <span>{selectedSession.subject}</span>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`font-semibold ${
+                      selectedSession.status === 'active'
+                        ? 'text-teal-700'
+                        : selectedSession.status === 'draft'
+                          ? 'text-amber-700'
+                          : 'text-slate-600'
+                    }`}
+                  >
+                    {selectedSession.status === 'active'
+                      ? 'Live'
+                      : selectedSession.status === 'draft'
+                        ? 'Draft'
+                        : 'Completed'}
+                  </span>
+                  {selectedSession.isDemo && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-semibold text-amber-700">DEMO DATA</span>
+                    </>
+                  )}
+                </div>
+
+                <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900">
+                  {selectedSession.topic}
+                </h1>
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  {selectedSession.status === 'draft' && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenDraftReview(selectedSession)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#3152E0] text-white text-xs font-semibold whitespace-nowrap"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      Review &amp; Go Live
+                    </button>
+                  )}
+                  {selectedSession.status === 'active' && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleStatus('completed')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium whitespace-nowrap"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Complete Session
+                    </button>
+                  )}
+                  {selectedSession.status === 'completed' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFollowUpParent(selectedSession);
+                          setCreateError(null);
+                          setShowCreator(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#3152E0] hover:bg-[#2541BA] text-white text-xs font-semibold whitespace-nowrap"
+                      >
+                        <GitCompareArrows className="w-3.5 h-3.5" />
+                        Start Follow-up Quiz
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleStatus('active')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium whitespace-nowrap"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        Reopen Live
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('report')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[#3152E0] text-xs font-semibold whitespace-nowrap"
+                  >
+                    Generate AI Report
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowQrModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium whitespace-nowrap"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    Project QR
+                  </button>
+                </div>
+              </div>
+
+              {/* Compact inline QR join panel */}
+              <div className="flex items-center gap-4 border-t lg:border-t-0 lg:border-l border-slate-100 pt-4 lg:pt-0 lg:pl-6 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowQrModal(true)}
+                  aria-label="Open full-screen QR code"
+                  className="p-2 bg-white border border-slate-200 rounded-xl hover:border-[#3152E0] pulse-transition"
+                >
+                  <QRCodeSVG value={joinUrl} size={84} level="M" />
+                </button>
+                <div className="space-y-1.5 max-w-[260px]">
+                  <p className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                    <QrCode className="w-3.5 h-3.5 text-[#3152E0]" />
+                    Student join link
+                  </p>
+                  <p
+                    title={joinUrl}
+                    className="font-mono text-xs text-slate-700 truncate"
+                  >
+                    /s/{selectedSession.id}
+                  </p>
+                  <div className="flex items-center gap-3 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={handleCopyJoinUrl}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#3152E0] hover:underline whitespace-nowrap"
+                    >
+                      {copiedUrl ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedUrl ? 'Copied' : 'Copy link'}
+                    </button>
+                    <a
+                      href={`/s/${selectedSession.id}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Open
+                    </a>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 4-Column Calculated KPI Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white border border-slate-200 rounded-2xl p-5">
+                <p className="text-xs text-slate-500 mb-1">Quiz participants</p>
+                <p className="font-mono tabular-nums text-3xl font-bold text-slate-900">
+                  {stats.participantCount}
+                </p>
+                <p className="text-xs text-slate-500 mt-1">
+                  {selectedSession.isDemo ? 'Simulated responses' : 'Anonymous submissions'}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-2xl p-5">
+                <p className="text-xs text-slate-500 mb-1">Average quiz score</p>
+                <p className="font-mono tabular-nums text-3xl font-bold text-slate-900">
+                  {stats.averageScore.toFixed(1)}
+                  <span className="text-lg text-slate-400 font-normal">/5</span>
+                </p>
+                <p className="text-xs text-teal-700 font-medium mt-1 tabular-nums">
+                  {stats.averageScorePercent}% class average
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-2xl p-5">
+                <p className="text-xs text-slate-500 mb-1">Most difficult question</p>
+                <p className="font-mono tabular-nums text-3xl font-bold text-rose-600">
+                  {stats.hardestQuestion ? stats.hardestQuestion.label : '—'}
+                </p>
+                <p className="text-xs text-slate-500 mt-1 truncate">
+                  {stats.hardestQuestion
+                    ? `${stats.hardestQuestion.conceptTag} (${stats.hardestQuestion.accuracyPercent}%)`
+                    : 'Waiting for answers'}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-2xl p-5">
+                <p className="text-xs text-slate-500 mb-1">Submitted doubts</p>
+                <p className="font-mono tabular-nums text-3xl font-bold text-slate-900">
+                  {stats.totalDoubts}
+                </p>
+                <p className="text-xs text-slate-500 mt-1 tabular-nums">
+                  {stats.redactedDoubtCount} redacted · {stats.visibleClusters.length} visible topics
+                </p>
+              </div>
+            </div>
+
+            {/* Recharts Visualizations */}
+            <QuizCharts stats={stats} />
+
+            {/* Visible Privacy Guard Panel */}
+            <PrivacyGuardPanel stats={stats} />
+
+            {/* Privacy-Filtered Doubt Clusters */}
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-slate-900">
+                    Grouped doubt themes
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Only clusters with 3 or more doubts are shown. Sample questions from smaller groups are suppressed.
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1.5 text-xs text-teal-700 font-medium">
+                  <ShieldCheck className="w-4 h-4" />
+                  Privacy threshold: ≥ 3 doubts
+                </span>
+              </div>
+
+              {stats.visibleClusters.length === 0 ? (
+                <p className="text-sm text-slate-500 py-6 text-center">
+                  No doubt topic has reached 3 submissions yet.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {stats.visibleClusters.map((cluster) => (
+                    <article
+                      key={cluster.clusterId}
+                      className="border border-slate-200 rounded-xl p-4 space-y-3"
+                    >
+                      <div className="flex items-baseline justify-between gap-2">
+                        <h3 className="font-display text-sm font-bold text-slate-900">
+                          {cluster.topicTag}
+                        </h3>
+                        <span className="font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
+                          {cluster.count} doubts · {cluster.totalUpvotes} upvotes
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        Languages: {cluster.languages.join(', ')}
+                      </p>
+                      <ul className="space-y-2 border-t border-slate-100 pt-2.5">
+                        {cluster.sampleDoubts.slice(0, 3).map((d) => (
+                          <li key={d.id} className="text-xs text-slate-700 leading-relaxed">
+                            <p className="font-medium text-slate-900">{d.cleanedDoubt}</p>
+                            {d.englishVersion.toLowerCase() !== d.cleanedDoubt.toLowerCase() && (
+                              <p className="text-slate-500 mt-0.5">EN: {d.englishVersion}</p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </article>
+                  ))}
+                </div>
+              )}
+
+              {stats.suppressedClustersCount > 0 && (
+                <p className="text-xs text-slate-500 pt-2 border-t border-slate-100">
+                  {stats.suppressedClustersCount} small topic cluster{stats.suppressedClustersCount === 1 ? '' : 's'} ({stats.suppressedDoubtsCount} doubt{stats.suppressedDoubtsCount === 1 ? '' : 's'}) intentionally suppressed to protect student privacy.
+                </p>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* TAB 3: AI Report */}
+        {!reviewSession && activeTab === 'report' && selectedSession && (
+          <AiReportView
+            reportDoc={reportDoc}
+            loading={generatingReport}
+            error={reportError}
+            onGenerate={handleGenerateReport}
+            disabled={!stats || (stats.participantCount === 0 && stats.totalDoubts === 0)}
+          />
+        )}
+
+        {/* TAB 4: Learning Recovery Loop */}
+        {!reviewSession && activeTab === 'recovery' && (
+          <div className="space-y-6">
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  Learning Recovery Loop
+                </h1>
+                <p className="text-sm text-slate-600 mt-0.5">
+                  Compare an initial lecture session against a follow-up revision quiz.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label htmlFor="parent-select" className="block text-xs font-medium text-slate-500 mb-1">
+                    Class 1 (Original)
+                  </label>
+                  <select
+                    id="parent-select"
+                    value={parentCompId}
+                    onChange={(e) => setParentCompId(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                  >
+                    {sessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.topic} ({s.id === DEMO_SESSION_ID ? 'DEMO Class 1' : s.id.slice(0, 8)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="followup-select" className="block text-xs font-medium text-slate-500 mb-1">
+                    Class 2 (Follow-up)
+                  </label>
+                  <select
+                    id="followup-select"
+                    value={followUpCompId}
+                    onChange={(e) => setFollowUpCompId(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                  >
+                    {sessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.topic} ({s.id === DEMO_FOLLOWUP_ID ? 'DEMO Follow-up' : s.id.slice(0, 8)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {parentCompSession && followUpCompSession && parentCompStats && followUpCompStats ? (
+              <RecoveryComparison
+                parentSession={parentCompSession}
+                followUpSession={followUpCompSession}
+                parentStats={parentCompStats}
+                followUpStats={followUpCompStats}
+                points={comparisonPoints}
+                savedComparison={savedComparison}
+                loadingVerdict={loadingVerdict}
+                error={comparisonError}
+                onGenerateVerdict={handleGenerateComparisonVerdict}
+              />
+            ) : (
+              <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
+                Select two sessions above or click “Start Follow-up Quiz” from a completed session.
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      <footer className="w-full max-w-7xl mx-auto px-6 py-6 border-t border-slate-200/80 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-4">
+        <span>Numbers calculated by ClassPulse AI. Learning insights powered by Google Gemini.</span>
+        <span>Demo gate active · Teacher dashboard</span>
+      </footer>
+
+      {showCreator && (
+        <SessionCreator
+          title={followUpParent ? `Start follow-up quiz: ${followUpParent.topic}` : 'Start a new session'}
+          subtitle={
+            followUpParent
+              ? 'Creates a linked follow-up session with 5 fresh diagnostic questions covering the same concepts.'
+              : 'Gemini will generate 5 topic-specific MCQs for your review before students join.'
+          }
+          initialSubject={followUpParent?.subject || ''}
+          initialTopic={followUpParent?.topic || ''}
+          initialMaterial={followUpParent?.learningMaterial || ''}
+          isFollowUp={Boolean(followUpParent)}
+          loading={creatingQuiz}
+          error={createError}
+          onCancel={() => {
+            setShowCreator(false);
+            setFollowUpParent(null);
+            setCreateError(null);
+          }}
+          onSubmit={handleCreateSession}
+        />
+      )}
+
+      {showQrModal && selectedSession && (
+        <QrProjectionModal
+          session={selectedSession}
+          joinUrl={joinUrl}
+          onClose={() => setShowQrModal(false)}
+        />
+      )}
+    </div>
+  );
+}

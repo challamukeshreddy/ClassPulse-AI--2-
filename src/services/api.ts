@@ -1,0 +1,203 @@
+/**
+ * Client-side API wrapper communicating strictly with our Express server (/api/*).
+ * Never imports @google/genai or reads GEMINI_API_KEY in browser code.
+ */
+
+import type {
+  AiTeacherReport,
+  AnswerKeyEntry,
+  CleanedDoubtResult,
+  PublicQuestion,
+} from '../types/classpulse';
+
+async function parseJsonOrThrow<T>(response: Response): Promise<T> {
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error(`Request failed (${response.status}). Please try again.`);
+  }
+  if (!response.ok) {
+    const errMsg =
+      typeof payload === 'object' && payload !== null && 'error' in payload
+        ? String((payload as { error: unknown }).error)
+        : `Request failed (${response.status}).`;
+    throw new Error(errMsg);
+  }
+  return payload as T;
+}
+
+function authHeaders(teacherToken: string): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${teacherToken}`,
+  };
+}
+
+export async function loginTeacher(passcode: string): Promise<{
+  token: string;
+  expiresAt: number;
+  usingCustomPasscode: boolean;
+  demoNotice: string;
+}> {
+  const res = await fetch('/api/teacher/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode }),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function sealAnswerKeysApi(
+  teacherToken: string,
+  keys: AnswerKeyEntry[]
+): Promise<{ encryptedAnswerKey: string }> {
+  const res = await fetch('/api/quiz/seal-keys', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+    body: JSON.stringify({ keys }),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function revealAnswerKeysApi(
+  teacherToken: string,
+  encryptedAnswerKey: string
+): Promise<{ keys: AnswerKeyEntry[] }> {
+  const res = await fetch('/api/quiz/reveal-keys', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+    body: JSON.stringify({ encryptedAnswerKey }),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function generateQuizApi(
+  teacherToken: string,
+  params: {
+    subject: string;
+    topic: string;
+    learningMaterial?: string;
+    isFollowUp?: boolean;
+    previousConcepts?: string[];
+  }
+): Promise<{
+  publicQuestions: PublicQuestion[];
+  answerKeys: AnswerKeyEntry[];
+  encryptedAnswerKey: string;
+}> {
+  const res = await fetch('/api/ai/generate-quiz', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function checkAnswerApi(params: {
+  encryptedAnswerKey: string;
+  questionIndex: number;
+  selectedIndex: number;
+}): Promise<{
+  isCorrect: boolean;
+  correctAnswerIndex: number;
+  explanation: string;
+}> {
+  const res = await fetch('/api/quiz/check-answer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function gradeQuizApi(params: {
+  encryptedAnswerKey: string;
+  answers: number[];
+}): Promise<{
+  score: number;
+  correctFlags: boolean[];
+  explanations: { correctAnswerIndex: number; explanation: string }[];
+}> {
+  const res = await fetch('/api/quiz/grade', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function cleanDoubtApi(params: {
+  rawDoubt: string;
+  topic: string;
+}): Promise<CleanedDoubtResult> {
+  const res = await fetch('/api/ai/clean-doubt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function analyzeSessionApi(
+  teacherToken: string,
+  params: {
+    topic: string;
+    subject?: string;
+    stats: {
+      participantCount: number;
+      averageScore: number;
+      averageScorePercent: number;
+      scoreDistribution: { label: string; count: number }[];
+      questionStats: {
+        label: string;
+        conceptTag: string;
+        difficulty: string;
+        accuracyPercent: number;
+        correctCount: number;
+        totalCount: number;
+      }[];
+      hardestQuestionLabel?: string | null;
+      totalDoubts: number;
+      suppressedClustersCount: number;
+      suppressedDoubtsCount: number;
+    };
+    doubts: {
+      englishVersion: string;
+      language: string;
+      topicTag: string;
+      upvoteCount: number;
+    }[];
+  }
+): Promise<{ report: AiTeacherReport; generatedAt: string }> {
+  const res = await fetch('/api/ai/analyze-session', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
+
+export async function compareSessionsApi(
+  teacherToken: string,
+  params: {
+    topic: string;
+    parentStats: {
+      participantCount: number;
+      averageScorePercent: number;
+      questionStats: { label: string; conceptTag: string; accuracyPercent: number }[];
+    };
+    followUpStats: {
+      participantCount: number;
+      averageScorePercent: number;
+      questionStats: { label: string; conceptTag: string; accuracyPercent: number }[];
+    };
+  }
+): Promise<{ verdict: string; summary: string; generatedAt: string }> {
+  const res = await fetch('/api/ai/compare-sessions', {
+    method: 'POST',
+    headers: authHeaders(teacherToken),
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
