@@ -12,7 +12,8 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
-import express from 'express';
+import crypto from 'node:crypto';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +24,13 @@ import {
 } from './server/auth.ts';
 import { doc, getDoc } from 'firebase/firestore';
 import { encryptAnswerKey, findAnswerKeyEntry, resolveAnswerKeys } from './server/answerKey.ts';
+import {
+  loadAndValidateSession,
+  recordAttemptAnswerProgress,
+  saveFinalResponseIdempotent,
+  SessionStateError,
+  startOrResumeAttempt,
+} from './server/attempts.ts';
 import { DEMO_KEYS_CLASS_1, DEMO_KEYS_CLASS_2 } from './server/demoKeys.ts';
 import { deleteDemoDataOnServer } from './server/demoReset.ts';
 import { getServerFirestore } from './server/firestore.ts';
@@ -36,6 +44,7 @@ import {
   cleanDoubt,
   cleanDoubtBatch,
   compareSessionResults,
+  GEMINI_MODEL,
   GeminiApiError,
   geminiManager,
   generateQuiz,
@@ -54,7 +63,9 @@ import {
   joinCodeRequestSchema,
   revealKeysRequestSchema,
   sealKeysRequestSchema,
+  startAttemptRequestSchema,
 } from './server/validation.ts';
+import { isValidPublicAppUrl, normalizeOrigin } from './src/utils/qrUrl.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,11 +78,37 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
+  // Privacy-safe request ID header & structured error tracking (never logs secrets or raw doubts)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const requestId =
+      typeof req.headers['x-request-id'] === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(req.headers['x-request-id'])
+        ? req.headers['x-request-id']
+        : crypto.randomUUID();
+    res.locals.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+    next();
+  });
+
+  function logServerError(res: Response, endpoint: string, status: number, detail: string) {
+    const requestId = typeof res.locals.requestId === 'string' ? res.locals.requestId : 'unknown';
+    console.error(`[api] requestId=${requestId} endpoint=${endpoint} status=${status} error=${detail}`);
+  }
+
   // Health check
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      geminiModel: GEMINI_MODEL,
+    });
+  });
+
+  // Safe public deployment URL metadata for generating shareable QR codes (never exposes secrets)
+  app.get('/api/config/public', (_req, res) => {
+    const candidates = [process.env.PUBLIC_APP_URL, process.env.APP_URL];
+    const publicAppUrl = candidates.find((candidate) => isValidPublicAppUrl(candidate)) || null;
+    res.json({
+      publicAppUrl: publicAppUrl ? normalizeOrigin(publicAppUrl) : null,
     });
   });
 
@@ -250,51 +287,207 @@ async function startServer() {
     }
   });
 
-  // Student checks a single question right after locking their selection
-  app.post('/api/quiz/check-answer', (req, res) => {
+  // Starts or resumes an isolated student quiz attempt (idempotent, zero Gemini calls)
+  app.post('/api/quiz/attempt/start', async (req, res) => {
+    const parsed = startAttemptRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid attempt start payload.' });
+      return;
+    }
+    try {
+      const session = await loadAndValidateSession(parsed.data.sessionId);
+      if (session.isDemo && parsed.data.isDemoRetake) {
+        res.json({
+          attemptId: null,
+          status: 'in_progress',
+          alreadyCompleted: false,
+          isDemoRetake: true,
+        });
+        return;
+      }
+      const result = await startOrResumeAttempt({
+        sessionId: session.id,
+        attemptToken: parsed.data.attemptToken,
+        questionCount: session.questionCount,
+        isDemo: session.isDemo,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof SessionStateError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      logServerError(res, '/api/quiz/attempt/start', 500, detail);
+      res.status(500).json({ error: 'Unable to start quiz attempt right now. Please try again.' });
+    }
+  });
+
+  // Student checks a single question right after locking their selection.
+  // Deterministic verification (zero Gemini calls) + per-student attempt progress persistence.
+  app.post('/api/quiz/check-answer', async (req, res) => {
     const parsed = checkAnswerRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid answer check payload.' });
       return;
     }
     try {
-      const keys = resolveAnswerKeys(parsed.data.encryptedAnswerKey, parsed.data.sessionId);
+      let encryptedAnswerKey = parsed.data.encryptedAnswerKey || '';
+      let sessionMeta: Awaited<ReturnType<typeof loadAndValidateSession>> | null = null;
+
+      if (parsed.data.sessionId) {
+        sessionMeta = await loadAndValidateSession(parsed.data.sessionId);
+        // Always prefer the trusted server-fetched answer key envelope from Firestore
+        encryptedAnswerKey = sessionMeta.encryptedAnswerKey;
+
+        if (parsed.data.questionIndex >= sessionMeta.questionCount) {
+          res.status(404).json({ error: 'Question not found in this classroom session.' });
+          return;
+        }
+        if (parsed.data.questionId && sessionMeta.questionSet.length > 0) {
+          const existsInSession = sessionMeta.questionSet.some((q) => q.id === parsed.data.questionId);
+          if (!existsInSession) {
+            res.status(404).json({ error: 'Question not found in this classroom session.' });
+            return;
+          }
+        }
+      }
+
+      if (!encryptedAnswerKey) {
+        res.status(400).json({ error: 'Missing session verification key.' });
+        return;
+      }
+
+      let keys;
+      try {
+        keys = resolveAnswerKeys(encryptedAnswerKey, parsed.data.sessionId);
+      } catch (decryptErr) {
+        const detail = decryptErr instanceof Error ? decryptErr.message : String(decryptErr);
+        logServerError(res, '/api/quiz/check-answer', 400, `session=${parsed.data.sessionId || 'none'} ${detail}`);
+        res.status(400).json({
+          error: 'Unable to verify answer against session key. The session may have been sealed with a different server secret — ask your teacher to reopen or recreate the session.',
+          code: 'answer_key_mismatch',
+        });
+        return;
+      }
+
       const entry = findAnswerKeyEntry(keys, parsed.data.questionIndex, parsed.data.questionId);
       if (!entry) {
         res.status(404).json({ error: 'Question not found in session answer key.' });
         return;
       }
+
       const isCorrect = parsed.data.selectedIndex === entry.correctAnswerIndex;
+      let progress: { attemptId: string; answeredCount: number; alreadyCompleted: boolean } | null = null;
+
+      if (
+        sessionMeta &&
+        parsed.data.attemptToken &&
+        !(sessionMeta.isDemo && parsed.data.isDemoRetake)
+      ) {
+        try {
+          progress = await recordAttemptAnswerProgress({
+            sessionId: sessionMeta.id,
+            attemptToken: parsed.data.attemptToken,
+            questionCount: sessionMeta.questionCount,
+            questionIndex: parsed.data.questionIndex,
+            selectedIndex: parsed.data.selectedIndex,
+            isCorrect,
+            isDemo: sessionMeta.isDemo,
+          });
+        } catch (progressErr) {
+          // Do not fail deterministic answer verification if non-critical progress write briefly errors
+          const detail = progressErr instanceof Error ? progressErr.message : String(progressErr);
+          logServerError(res, '/api/quiz/check-answer:attempt-progress', 500, `session=${sessionMeta.id} ${detail}`);
+        }
+      }
+
       res.json({
         isCorrect,
         correctAnswerIndex: entry.correctAnswerIndex,
         explanation: entry.explanation,
+        questionId: entry.id,
+        questionIndex: parsed.data.questionIndex,
+        ...(progress ? { attemptId: progress.attemptId, answeredCount: progress.answeredCount } : {}),
       });
     } catch (err) {
-      console.error('[check-answer] verification failed:', err instanceof Error ? err.message : String(err));
-      res.status(400).json({
-        error: 'Unable to verify answer against session key. The session may have been sealed with a different server secret — ask your teacher to reopen or reset the session.',
-      });
+      if (err instanceof SessionStateError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      logServerError(res, '/api/quiz/check-answer', 500, detail);
+      res.status(500).json({ error: 'Unexpected error while verifying your answer. Please try again.' });
     }
   });
 
-  // Authoritative grading of all quiz answers before saving to Firestore
-  app.post('/api/quiz/grade', (req, res) => {
+  // Authoritative deterministic grading & idempotent Firestore persistence (zero Gemini calls)
+  app.post('/api/quiz/grade', async (req, res) => {
     const parsed = gradeQuizRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Please answer every question before submitting.' });
       return;
     }
     try {
-      const keys = resolveAnswerKeys(parsed.data.encryptedAnswerKey, parsed.data.sessionId);
+      let encryptedAnswerKey = parsed.data.encryptedAnswerKey || '';
+      let sessionMeta: Awaited<ReturnType<typeof loadAndValidateSession>> | null = null;
+
+      if (parsed.data.sessionId) {
+        sessionMeta = await loadAndValidateSession(parsed.data.sessionId);
+        encryptedAnswerKey = sessionMeta.encryptedAnswerKey;
+      }
+
+      if (!encryptedAnswerKey) {
+        res.status(400).json({ error: 'Missing session verification key.' });
+        return;
+      }
+
+      let keys;
+      try {
+        keys = resolveAnswerKeys(encryptedAnswerKey, parsed.data.sessionId);
+      } catch (decryptErr) {
+        const detail = decryptErr instanceof Error ? decryptErr.message : String(decryptErr);
+        logServerError(res, '/api/quiz/grade', 400, `session=${parsed.data.sessionId || 'none'} ${detail}`);
+        res.status(400).json({
+          error: 'Unable to grade quiz responses because the session key could not be verified.',
+          code: 'answer_key_mismatch',
+        });
+        return;
+      }
+
       if (parsed.data.answers.length !== keys.length) {
         res.status(400).json({
           error: `Please answer all ${keys.length} questions before submitting.`,
         });
         return;
       }
+
       const correctFlags = parsed.data.answers.map((ans, idx) => ans === keys[idx].correctAnswerIndex);
       const score = correctFlags.reduce((acc, flag) => acc + (flag ? 1 : 0), 0);
+
+      let saved = false;
+      let alreadySubmitted = false;
+      let responseId: string | null = null;
+
+      if (
+        sessionMeta &&
+        parsed.data.attemptToken &&
+        !(sessionMeta.isDemo && parsed.data.isDemoRetake)
+      ) {
+        const persisted = await saveFinalResponseIdempotent({
+          sessionId: sessionMeta.id,
+          attemptToken: parsed.data.attemptToken,
+          answers: parsed.data.answers,
+          correctFlags,
+          score,
+          confidenceRatings: parsed.data.confidenceRatings,
+          isDemo: sessionMeta.isDemo,
+        });
+        saved = persisted.saved;
+        alreadySubmitted = persisted.alreadySubmitted;
+        responseId = persisted.responseId;
+      }
+
       res.json({
         score,
         correctFlags,
@@ -302,9 +495,18 @@ async function startServer() {
           correctAnswerIndex: k.correctAnswerIndex,
           explanation: k.explanation,
         })),
+        saved,
+        alreadySubmitted,
+        ...(responseId ? { responseId } : {}),
       });
-    } catch {
-      res.status(400).json({ error: 'Unable to grade quiz responses.' });
+    } catch (err) {
+      if (err instanceof SessionStateError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      logServerError(res, '/api/quiz/grade', 500, detail);
+      res.status(500).json({ error: 'Unable to save and grade quiz responses right now. Please try again.' });
     }
   });
 
@@ -332,7 +534,10 @@ async function startServer() {
 
   // Lightweight privacy-safe Gemini telemetry (teacher-protected, zero keys or raw doubts)
   app.get('/api/ai/metrics', requireTeacherAuth, (_req, res) => {
-    res.json(geminiManager.getMetrics());
+    res.json({
+      model: GEMINI_MODEL,
+      ...geminiManager.getMetrics(),
+    });
   });
 
   // --- Gemini Call 1: Generate N MCQs in a single cached structured request (teacher protected) ---
@@ -494,11 +699,33 @@ async function startServer() {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
-      app.get('/{*splat}', (_req, res) => {
+      // Express 4 compatible SPA fallback so QR/deep links like /s/:sessionId and /teacher work in production.
+      app.use((req, res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          next();
+          return;
+        }
+        if (req.path === '/api' || req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
+          next();
+          return;
+        }
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
   }
+
+  // Final JSON error handler so malformed JSON or unexpected errors never return HTML/502
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const syntaxErr = err as { type?: string; status?: number };
+    if (syntaxErr?.type === 'entity.parse.failed' || syntaxErr?.status === 400) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    logServerError(res, req.path, 500, detail);
+    res.status(500).json({ error: 'Unexpected server error. Please try again.' });
+  });
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`ClassPulse AI server listening on http://localhost:${PORT}`);

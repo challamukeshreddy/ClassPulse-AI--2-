@@ -250,3 +250,53 @@ test('classifies daily quota vs temporary rate limit accurately', () => {
   assert.equal(daily.retryable, false);
   assert.equal(daily.quotaExhausted, true);
 });
+
+test('caps temporary 429 retries at maxRetries=3 (4 total attempts)', async () => {
+  const { manager, sleeps } = makeManager({ config: { maxRetries: 3 } });
+  let calls = 0;
+
+  await assert.rejects(
+    () =>
+      manager.executeCached({
+        operation: 'generateQuiz',
+        label: 'Quiz generation',
+        cacheKey: 'k-max-retries',
+        ttlMs: 10_000,
+        execute: async () => {
+          calls += 1;
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+        },
+      }),
+    (err: unknown) => err instanceof GeminiApiError && err.kind === 'rate_limited'
+  );
+
+  assert.equal(calls, 4, '1 initial attempt + 3 retries = 4 total attempts');
+  assert.equal(sleeps.length, 3, 'must perform at most 3 retry sleeps');
+});
+
+test('does not retry unavailable model 404 errors', async () => {
+  const { manager, sleeps } = makeManager();
+  let calls = 0;
+
+  await assert.rejects(
+    () =>
+      manager.executeCached({
+        operation: 'generateQuiz',
+        label: 'Quiz generation',
+        cacheKey: 'k-model-404',
+        ttlMs: 10_000,
+        execute: async () => {
+          calls += 1;
+          throw Object.assign(new Error('NOT_FOUND: model not found'), { status: 404 });
+        },
+      }),
+    (err: unknown) =>
+      err instanceof GeminiApiError &&
+      err.kind === 'model_unavailable' &&
+      err.retryable === false &&
+      err.statusCode === 404
+  );
+
+  assert.equal(calls, 1);
+  assert.equal(sleeps.length, 0);
+});

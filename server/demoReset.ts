@@ -2,7 +2,7 @@ import { collection, deleteDoc, doc, getDoc, getDocs, limit, query, where } from
 import { DEMO_SESSION_IDS } from './demoKeys.ts';
 import { getServerFirestore } from './firestore.ts';
 
-const DEMO_CHILD_COLLECTIONS = ['responses', 'doubts', 'doubtClusters', 'votes', 'reports'] as const;
+const DEMO_CHILD_COLLECTIONS = ['attempts', 'responses', 'doubts', 'doubtClusters', 'votes', 'reports'] as const;
 
 export interface DemoResetSummary {
   deletedCounts: Record<string, number>;

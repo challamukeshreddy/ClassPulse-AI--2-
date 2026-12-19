@@ -12,15 +12,20 @@ import {
   Languages,
   Clock,
   Shuffle,
+  RotateCcw,
 } from 'lucide-react';
 import {
   getSessionById,
   subscribeSessionDoubts,
   submitCleanedDoubt,
-  submitQuizResponse,
   upvoteDoubtAtomic,
 } from '../firebase/firestoreService';
-import { checkAnswerApi, cleanDoubtApi, gradeQuizApi } from '../services/api';
+import {
+  checkAnswerApi,
+  cleanDoubtApi,
+  gradeQuizApi,
+  startQuizAttemptApi,
+} from '../services/api';
 import {
   getLocalVotedDoubtIds,
   getOrCreateSessionToken,
@@ -88,6 +93,7 @@ export function StudentPage() {
   const [submittingQuiz, setSubmittingQuiz] = useState(false);
   const [finalScore, setFinalScore] = useState<number | null>(null);
   const [alreadySubmitted, setAlreadySubmitted] = useState(false);
+  const [isDemoRetake, setIsDemoRetake] = useState(false);
 
   // Doubt portal deadline live clock (ticks every 30s)
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -113,10 +119,15 @@ export function StudentPage() {
       return;
     }
 
+    setStep('welcome');
+    setCurrentIdx(0);
+    setFeedbackMap({});
+    setPendingConfidence('skipped');
+    setQuizError(null);
+    setFinalScore(null);
+    setIsDemoRetake(false);
     setVotedIds(getLocalVotedDoubtIds(sessionId));
-    if (hasSubmittedQuizLocally(sessionId)) {
-      setAlreadySubmitted(true);
-    }
+    setAlreadySubmitted(hasSubmittedQuizLocally(sessionId));
 
     getSessionById(sessionId)
       .then((found) => {
@@ -176,12 +187,15 @@ export function StudentPage() {
 
     try {
       const activeQuestion = session.questionSet[currentIdx];
+      const attemptToken = getOrCreateSessionToken(session.id);
       const check = await checkAnswerApi({
         encryptedAnswerKey: session.encryptedAnswerKey,
         sessionId: session.id,
         questionId: activeQuestion?.id,
         questionIndex: currentIdx,
         selectedIndex: optionIdx,
+        attemptToken,
+        isDemoRetake,
       });
 
       const nextAnswers = [...answers];
@@ -226,52 +240,52 @@ export function StudentPage() {
     setSubmittingQuiz(true);
     setQuizError(null);
 
-    let graded: Awaited<ReturnType<typeof gradeQuizApi>>;
+    const rawToken = getOrCreateSessionToken(session.id);
+    const previouslySubmitted = hasSubmittedQuizLocally(session.id);
+    const treatAsDemoRetake = Boolean(session.isDemo && (isDemoRetake || previouslySubmitted));
+
     try {
-      graded = await gradeQuizApi({
+      const graded = await gradeQuizApi({
         encryptedAnswerKey: session.encryptedAnswerKey,
         sessionId: session.id,
         answers: numericAnswers,
+        confidenceRatings,
+        attemptToken: rawToken,
+        isDemoRetake: treatAsDemoRetake,
       });
-    } catch (err) {
-      setQuizError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to verify quiz answers with the server. Please retry.'
-      );
-      setSubmittingQuiz(false);
-      return;
-    }
 
-    try {
-      const rawToken = getOrCreateSessionToken(session.id);
-      if (!hasSubmittedQuizLocally(session.id)) {
-        await submitQuizResponse({
-          sessionId: session.id,
-          answers: numericAnswers,
-          correctFlags: graded.correctFlags,
-          score: graded.score,
-          confidenceRatings,
-          rawSessionToken: rawToken,
-          isDemo: session.isDemo,
-        });
+      if (!treatAsDemoRetake) {
         markQuizSubmittedLocally(session.id);
       }
+      setIsDemoRetake(treatAsDemoRetake);
       setFinalScore(graded.score);
       setAlreadySubmitted(true);
       setStep('results');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('permission') || msg.includes('already')) {
-        // Duplicate token rejected by Firestore rules — gracefully transition
-        setAlreadySubmitted(true);
-        setStep('results');
-      } else {
-        setQuizError('Could not save your quiz response. Please try again.');
-      }
+      setQuizError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to save and verify your quiz responses. Please retry.'
+      );
     } finally {
       setSubmittingQuiz(false);
     }
+  };
+
+  const handleRestartDemoQuiz = () => {
+    if (!session || !session.isDemo) return;
+    const count = session.questionSet.length || session.questionCount || 5;
+    setCurrentIdx(0);
+    setAnswers(new Array<number | null>(count).fill(null));
+    setConfidenceRatings(new Array<ConfidenceRating>(count).fill('skipped'));
+    setPendingConfidence('skipped');
+    setFeedbackMap({});
+    setQuizError(null);
+    setFinalScore(null);
+    setCheckingAnswer(false);
+    setSubmittingQuiz(false);
+    setIsDemoRetake(hasSubmittedQuizLocally(session.id));
+    setStep('quiz');
   };
 
   const handleSubmitDoubt = async (e: FormEvent) => {
@@ -465,12 +479,28 @@ export function StudentPage() {
             {alreadySubmitted ? (
               <div className="space-y-3">
                 <p className="text-sm font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-xl p-3">
-                  You already completed this quiz on this device. You can still ask doubts or upvote helpful ones below.
+                  {session.isDemo
+                    ? 'You already completed this demo quiz on this device. Restart it anytime to practice again, or open the doubts feed below.'
+                    : 'You already completed this quiz on this device. You can still ask doubts or upvote helpful ones below.'}
                 </p>
+                {session.isDemo && (
+                  <button
+                    type="button"
+                    onClick={handleRestartDemoQuiz}
+                    className="w-full min-h-[52px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#3152E0] hover:bg-[#2541BA] text-white font-semibold text-base pulse-transition"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    Restart Demo Quiz
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setStep('results')}
-                  className="w-full min-h-[52px] rounded-xl bg-[#3152E0] hover:bg-[#2541BA] text-white font-semibold text-base pulse-transition"
+                  className={
+                    session.isDemo
+                      ? 'w-full min-h-[48px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold text-sm pulse-transition'
+                      : 'w-full min-h-[52px] rounded-xl bg-[#3152E0] hover:bg-[#2541BA] text-white font-semibold text-base pulse-transition'
+                  }
                 >
                   Go to Doubts &amp; Feed
                 </button>
@@ -478,7 +508,32 @@ export function StudentPage() {
             ) : session.status === 'completed' ? (
               <div className="space-y-3">
                 <p className="text-sm text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">
-                  This quiz session has ended, but you can still view or upvote doubts.
+                  {session.isDemo
+                    ? 'This demo session is archived for comparison, but you can still practice the quiz or view doubts.'
+                    : 'This quiz session has ended, but you can still view or upvote doubts.'}
+                </p>
+                {session.isDemo && (
+                  <button
+                    type="button"
+                    onClick={handleRestartDemoQuiz}
+                    className="w-full min-h-[52px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold text-sm pulse-transition"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    Practice Demo Quiz
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setStep('results')}
+                  className="w-full min-h-[52px] rounded-xl bg-[#3152E0] hover:bg-[#2541BA] text-white font-semibold text-base pulse-transition"
+                >
+                  View Doubt Feed
+                </button>
+              </div>
+            ) : !session.isDemo && !portalOpen ? (
+              <div className="space-y-3">
+                <p className="text-sm text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  This quiz session has expired and is no longer accepting new submissions. You can still view existing doubts below.
                 </p>
                 <button
                   type="button"
@@ -491,7 +546,17 @@ export function StudentPage() {
             ) : (
               <button
                 type="button"
-                onClick={() => setStep('quiz')}
+                onClick={() => {
+                  const token = getOrCreateSessionToken(session.id);
+                  void startQuizAttemptApi({
+                    sessionId: session.id,
+                    attemptToken: token,
+                    isDemoRetake: false,
+                  }).catch(() => {
+                    // Non-blocking: first answered question will also create/resume the attempt doc
+                  });
+                  setStep('quiz');
+                }}
                 className="w-full min-h-[54px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#3152E0] hover:bg-[#2541BA] text-white font-semibold text-base pulse-transition"
               >
                 Start Quiz
@@ -510,14 +575,26 @@ export function StudentPage() {
         {step === 'quiz' && currentQuestion && (
           <section className="bg-white border border-slate-200 rounded-3xl p-6 space-y-6">
             <div>
-              <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
-                <span className="font-mono font-semibold text-[#3152E0]">
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-500 mb-2">
+                <span className="font-mono font-semibold text-[#3152E0] whitespace-nowrap">
                   Question {currentIdx + 1} of {session.questionSet.length}
                 </span>
-                <span>
-                  {displayNickname ? `${displayNickname} · ` : ''}
-                  {currentQuestion.conceptTag} · {currentQuestion.difficulty}
-                </span>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="truncate">
+                    {displayNickname ? `${displayNickname} · ` : ''}
+                    {currentQuestion.conceptTag} · {currentQuestion.difficulty}
+                  </span>
+                  {session.isDemo && (currentIdx > 0 || Object.keys(feedbackMap).length > 0) && (
+                    <button
+                      type="button"
+                      onClick={handleRestartDemoQuiz}
+                      className="inline-flex items-center gap-1 font-medium text-[#3152E0] hover:text-[#2541BA] whitespace-nowrap shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Restart
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
                 <div
@@ -652,18 +729,50 @@ export function StudentPage() {
         {/* Step 3: Score + Anonymous Doubt Submission + Doubt Feed */}
         {step === 'results' && (
           <div className="space-y-6">
-            {finalScore !== null && (
-              <section className="bg-white border border-slate-200 rounded-3xl p-6 text-center">
-                <p className="text-xs font-semibold text-teal-700 mb-1">
-                  {displayNickname ? `Great work, ${displayNickname}` : 'Quiz complete'}
+            {finalScore !== null ? (
+              <section className="bg-white border border-slate-200 rounded-3xl p-6 text-center space-y-3">
+                <p className="text-xs font-semibold text-teal-700">
+                  {displayNickname
+                    ? `Great work, ${displayNickname}`
+                    : isDemoRetake
+                      ? 'Demo retake complete'
+                      : 'Quiz complete'}
                 </p>
-                <p className="font-mono tabular-nums text-5xl font-bold text-slate-900 my-2">
+                <p className="font-mono tabular-nums text-5xl font-bold text-slate-900">
                   {finalScore}/{session.questionSet.length}
                 </p>
                 <p className="text-sm text-slate-600">
-                  Saved anonymously — no name, nickname, email, or IP recorded.
+                  {isDemoRetake
+                    ? 'Score verified by the server — class analytics unchanged.'
+                    : 'Saved anonymously — no name, nickname, email, or IP recorded.'}
                 </p>
+                {session.isDemo && (
+                  <button
+                    type="button"
+                    onClick={handleRestartDemoQuiz}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold pulse-transition"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    Restart Demo Quiz
+                  </button>
+                )}
               </section>
+            ) : (
+              session.isDemo && (
+                <section className="bg-white border border-slate-200 rounded-2xl p-4 flex items-center justify-between gap-3">
+                  <p className="text-sm text-slate-600">
+                    Want to run through the demo quiz from Question 1?
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleRestartDemoQuiz}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold whitespace-nowrap shrink-0 pulse-transition"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restart Demo Quiz
+                  </button>
+                </section>
+              )
             )}
 
             {/* Anonymous Doubt Box (with 24-hour countdown & automatic close) */}

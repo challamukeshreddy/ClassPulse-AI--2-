@@ -29,6 +29,7 @@ import type {
   DoubtClustersDoc,
   DoubtDoc,
   PublicQuestion,
+  QuizAttemptDoc,
   QuizResponseDoc,
   ReportDoc,
   SemanticDoubtCluster,
@@ -186,6 +187,35 @@ export function subscribeSessionResponses(
     (error) => {
       try {
         handleFirestoreError(error, OperationType.LIST, `responses?sessionId=${sessionId}`);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export function subscribeSessionAttempts(
+  sessionId: string,
+  onData: (attempts: QuizAttemptDoc[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'attempts'),
+    where('sessionId', '==', sessionId),
+    limit(300)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<QuizAttemptDoc, 'id'>),
+      }));
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, `attempts?sessionId=${sessionId}`);
       } catch (wrapped) {
         onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
       }

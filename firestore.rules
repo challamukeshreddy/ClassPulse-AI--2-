@@ -82,6 +82,30 @@ service cloud.firestore {
         && data.isDemo is bool;
     }
 
+    function isValidAttempt(data) {
+      return data.keys().hasAll([
+          'sessionId', 'attemptTokenHash', 'status', 'questionCount',
+          'answeredCount', 'answers', 'correctFlags', 'score',
+          'startedAt', 'lastActiveAt', 'isDemo'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'attemptTokenHash', 'status', 'questionCount',
+          'answeredCount', 'answers', 'correctFlags', 'score',
+          'startedAt', 'lastActiveAt', 'isDemo'
+        ])
+        && isValidId(data.sessionId)
+        && isValidHex64(data.attemptTokenHash)
+        && data.status in ['in_progress', 'completed']
+        && data.questionCount is int && data.questionCount >= 1 && data.questionCount <= 10
+        && data.answeredCount is int && data.answeredCount >= 0 && data.answeredCount <= data.questionCount
+        && data.answers is list && data.answers.size() == data.questionCount
+        && data.correctFlags is list && data.correctFlags.size() == data.questionCount
+        && data.score is int && data.score >= 0 && data.score <= data.questionCount
+        && isValidTimestampStr(data.startedAt)
+        && isValidTimestampStr(data.lastActiveAt)
+        && data.isDemo is bool;
+    }
+
     function isValidDoubt(data) {
       return data.keys().hasAll([
           'sessionId', 'cleanedDoubt', 'englishVersion', 'language',
@@ -208,6 +232,26 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'doubtDeadline', 'updatedAt']))
         );
       allow delete: if isValidId(sessionId) && existing().isDemo == true;
+    }
+
+    // Per-student quiz attempt progress (one isolated doc per anonymous device token)
+    match /attempts/{attemptId} {
+      allow get: if isValidVoteDocId(attemptId);
+      allow list: if isValidId(resource.data.sessionId);
+      allow create: if isValidVoteDocId(attemptId)
+        && isValidAttempt(incoming())
+        && attemptId == (incoming().sessionId + '_' + incoming().attemptTokenHash)
+        && exists(/databases/$(database)/documents/sessions/$(incoming().sessionId));
+      allow update: if isValidVoteDocId(attemptId)
+        && isValidAttempt(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().attemptTokenHash == existing().attemptTokenHash
+        && incoming().startedAt == existing().startedAt
+        && incoming().questionCount == existing().questionCount
+        && incoming().isDemo == existing().isDemo
+        && !(existing().status == 'completed' && incoming().status != 'completed')
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answeredCount', 'answers', 'correctFlags', 'score', 'lastActiveAt']);
+      allow delete: if isValidVoteDocId(attemptId) && existing().isDemo == true;
     }
 
     // Anonymous quiz responses: immutable once created, zero PII allowed

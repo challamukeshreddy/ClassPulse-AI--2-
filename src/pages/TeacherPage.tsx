@@ -29,6 +29,7 @@ import {
   saveDoubtClustersDoc,
   saveSessionReport,
   setSessionStatus,
+  subscribeSessionAttempts,
   subscribeSessionDoubts,
   subscribeSessionResponses,
   subscribeSessions,
@@ -46,6 +47,7 @@ import {
   ensureJoinCodeApi,
   fetchJoinCodesApi,
   generateQuizApi,
+  getPublicConfigApi,
   groupDoubtsApi,
   loginTeacher,
   revealAnswerKeysApi,
@@ -58,7 +60,9 @@ import {
   formatDoubtCountdown,
   getSafeDoubtsForReport,
   isDoubtPortalOpen,
+  summarizeParticipation,
 } from '../utils/analytics';
+import { resolveStudentJoinUrl } from '../utils/qrUrl';
 import { PrivacyGuardPanel } from '../components/PrivacyGuardPanel';
 import { QuizCharts } from '../components/QuizCharts';
 import { AiReportView } from '../components/AiReportView';
@@ -72,6 +76,7 @@ import type {
   DoubtClustersDoc,
   DoubtDoc,
   PublicQuestion,
+  QuizAttemptDoc,
   QuizResponseDoc,
   ReportDoc,
   SessionDoc,
@@ -94,8 +99,10 @@ export function TeacherPage() {
   const [sessionsError, setSessionsError] = useState<string | null>(null);
 
   // Real-time data for selected session
+  const [attempts, setAttempts] = useState<QuizAttemptDoc[]>([]);
   const [responses, setResponses] = useState<QuizResponseDoc[]>([]);
   const [doubts, setDoubts] = useState<DoubtDoc[]>([]);
+  const [publicAppUrl, setPublicAppUrl] = useState<string | null>(null);
   const [doubtClustersDoc, setDoubtClustersDoc] = useState<DoubtClustersDoc | null>(null);
   const [groupingDoubts, setGroupingDoubts] = useState(false);
   const [groupingError, setGroupingError] = useState<string | null>(null);
@@ -186,10 +193,16 @@ export function TeacherPage() {
     [parentCompStats, followUpCompStats]
   );
 
-  const joinUrl = useMemo(() => {
-    if (!selectedSession) return '';
-    return `${window.location.origin}/s/${selectedSession.id}`;
-  }, [selectedSession]);
+  const participation = useMemo(
+    () => summarizeParticipation(attempts, responses, nowMs),
+    [attempts, responses, nowMs]
+  );
+
+  const joinInfo = useMemo(() => {
+    if (!selectedSession) return { url: '', origin: '', isPreviewOnly: false };
+    return resolveStudentJoinUrl(selectedSession.id, window.location.origin, publicAppUrl);
+  }, [selectedSession, publicAppUrl]);
+  const joinUrl = joinInfo.url;
 
   const selectedJoinCode = selectedSession ? joinCodes[selectedSession.id] || selectedSession.joinCode || null : null;
 
@@ -264,14 +277,33 @@ export function TeacherPage() {
     };
   }, [teacherToken, selectedSession?.id, joinCodes]);
 
-  // Subscribe to real-time responses & doubts for the active session
+  // Load configured public deployment origin once for QR code generation
+  useEffect(() => {
+    let active = true;
+    getPublicConfigApi()
+      .then((cfg) => {
+        if (active) setPublicAppUrl(cfg.publicAppUrl);
+      })
+      .catch(() => {
+        // Fallback to window.location.origin
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Subscribe to real-time attempts, responses & doubts for the active session
   useEffect(() => {
     if (!teacherToken || !selectedSession?.id) {
+      setAttempts([]);
       setResponses([]);
       setDoubts([]);
       return;
     }
 
+    const unsubAttempts = subscribeSessionAttempts(selectedSession.id, setAttempts, () => {
+      // Keep dashboard functional if attempts listener reconnects
+    });
     const unsubResp = subscribeSessionResponses(selectedSession.id, setResponses, (err) =>
       setActionBanner({ kind: 'error', text: err.message })
     );
@@ -295,6 +327,7 @@ export function TeacherPage() {
       });
 
     return () => {
+      unsubAttempts();
       unsubResp();
       unsubDoubts();
     };
@@ -1274,6 +1307,11 @@ export function TeacherPage() {
                   >
                     /s/{selectedSession.id}
                   </p>
+                  {joinInfo.isPreviewOnly && (
+                    <p className="text-[11px] text-amber-800 leading-snug">
+                      Preview URL — publish and open the live link before projecting to phones.
+                    </p>
+                  )}
                   <div className="flex items-center gap-3 pt-0.5">
                     <button
                       type="button"
@@ -1302,10 +1340,11 @@ export function TeacherPage() {
               <div className="bg-white border border-slate-200 rounded-2xl p-5">
                 <p className="text-xs text-slate-500 mb-1">Quiz participants</p>
                 <p className="font-mono tabular-nums text-3xl font-bold text-slate-900">
-                  {stats.participantCount}
+                  {participation.totalJoined}
                 </p>
-                <p className="text-xs text-slate-500 mt-1">
-                  {selectedSession.isDemo ? 'Simulated responses' : 'Anonymous submissions'}
+                <p className="text-xs text-slate-500 mt-1 tabular-nums">
+                  {participation.completedCount} completed · {participation.inProgressCount} in progress
+                  {participation.activeNowCount > 0 ? ` · ${participation.activeNowCount} active` : ''}
                 </p>
               </div>
               <div className="bg-white border border-slate-200 rounded-2xl p-5">
@@ -1613,6 +1652,7 @@ export function TeacherPage() {
           session={selectedSession}
           joinUrl={joinUrl}
           joinCode={selectedJoinCode}
+          isPreviewUrl={joinInfo.isPreviewOnly}
           onClose={() => setShowQrModal(false)}
         />
       )}

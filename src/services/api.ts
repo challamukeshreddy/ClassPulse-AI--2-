@@ -7,6 +7,7 @@ import type {
   AiTeacherReport,
   AnswerKeyEntry,
   CleanedDoubtResult,
+  ConfidenceRating,
   PublicQuestion,
   SemanticDoubtCluster,
 } from '../types/classpulse';
@@ -41,9 +42,13 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   try {
     payload = await response.json();
   } catch {
+    const isGateway = response.status === 502 || response.status === 503 || response.status === 504;
     throw new ApiRequestError({
-      message: `Request failed (${response.status}). Please try again.`,
+      message: isGateway
+        ? `Server temporarily unavailable (${response.status}). Please retry in a moment.`
+        : `Request failed (${response.status}). Please try again.`,
       status: response.status,
+      retryable: isGateway,
     });
   }
   if (!response.ok) {
@@ -133,16 +138,44 @@ export async function generateQuizApi(
   return parseJsonOrThrow(res);
 }
 
+export async function getPublicConfigApi(): Promise<{ publicAppUrl: string | null }> {
+  const res = await fetch('/api/config/public');
+  return parseJsonOrThrow(res);
+}
+
+export async function startQuizAttemptApi(params: {
+  sessionId: string;
+  attemptToken: string;
+  isDemoRetake?: boolean;
+}): Promise<{
+  attemptId: string | null;
+  status: 'in_progress' | 'completed';
+  alreadyCompleted: boolean;
+}> {
+  const res = await fetch('/api/quiz/attempt/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow(res);
+}
+
 export async function checkAnswerApi(params: {
-  encryptedAnswerKey: string;
+  encryptedAnswerKey?: string;
   sessionId?: string;
   questionId?: string;
   questionIndex: number;
   selectedIndex: number;
+  attemptToken?: string;
+  isDemoRetake?: boolean;
 }): Promise<{
   isCorrect: boolean;
   correctAnswerIndex: number;
   explanation: string;
+  questionId?: string;
+  questionIndex?: number;
+  attemptId?: string;
+  answeredCount?: number;
 }> {
   const res = await fetch('/api/quiz/check-answer', {
     method: 'POST',
@@ -210,13 +243,19 @@ export async function resetDemoDataApi(teacherToken: string): Promise<{
 }
 
 export async function gradeQuizApi(params: {
-  encryptedAnswerKey: string;
+  encryptedAnswerKey?: string;
   sessionId?: string;
   answers: number[];
+  confidenceRatings?: ConfidenceRating[];
+  attemptToken?: string;
+  isDemoRetake?: boolean;
 }): Promise<{
   score: number;
   correctFlags: boolean[];
   explanations: { correctAnswerIndex: number; explanation: string }[];
+  saved?: boolean;
+  alreadySubmitted?: boolean;
+  responseId?: string;
 }> {
   const res = await fetch('/api/quiz/grade', {
     method: 'POST',

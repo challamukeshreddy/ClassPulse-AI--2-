@@ -65,6 +65,28 @@ export interface QuizResponseDoc {
   isDemo: boolean;
 }
 
+export interface QuizAttemptDoc {
+  id: string;
+  sessionId: string;
+  attemptTokenHash: string;
+  status: 'in_progress' | 'completed';
+  questionCount: number;
+  answeredCount: number;
+  answers: number[];
+  correctFlags: boolean[];
+  score: number;
+  startedAt: string;
+  lastActiveAt: string;
+  isDemo: boolean;
+}
+
+export interface ParticipationSummary {
+  totalJoined: number;
+  inProgressCount: number;
+  activeNowCount: number;
+  completedCount: number;
+}
+
 export interface DoubtDoc {
   id: string;
   sessionId: string;

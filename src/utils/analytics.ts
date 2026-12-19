@@ -3,8 +3,10 @@ import type {
   ConfidenceRating,
   DoubtCluster,
   DoubtDoc,
+  ParticipationSummary,
   PublicQuestion,
   QuestionStat,
+  QuizAttemptDoc,
   QuizResponseDoc,
   ScoreBucket,
   SessionStats,
@@ -159,12 +161,68 @@ export function groupDoubtsWithPrivacy(
  * Supports variable question counts (e.g., 3, 5, 7, 10).
  * Gemini never computes these numbers — it only interprets them.
  */
+export function deduplicateResponses(responses: QuizResponseDoc[]): QuizResponseDoc[] {
+  const seen = new Set<string>();
+  const unique: QuizResponseDoc[] = [];
+  for (const r of responses) {
+    const key = r.anonymousSessionTokenHash || r.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(r);
+  }
+  return unique;
+}
+
+export const ACTIVE_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+
+/**
+ * Combines live attempt docs and immutable completed responses without double-counting.
+ */
+export function summarizeParticipation(
+  attempts: QuizAttemptDoc[],
+  responses: QuizResponseDoc[],
+  nowMs: number = Date.now(),
+  activeWindowMs: number = ACTIVE_ATTEMPT_WINDOW_MS
+): ParticipationSummary {
+  const uniqueResponses = deduplicateResponses(responses);
+  const completedKeys = new Set<string>(
+    uniqueResponses.map((r) => r.anonymousSessionTokenHash || r.id)
+  );
+  const joinedKeys = new Set<string>(completedKeys);
+  let inProgressCount = 0;
+  let activeNowCount = 0;
+
+  for (const a of attempts) {
+    const key = a.attemptTokenHash || a.id;
+    if (joinedKeys.has(key) && completedKeys.has(key)) {
+      continue;
+    }
+    const isNewJoin = !joinedKeys.has(key);
+    joinedKeys.add(key);
+    if (a.status === 'in_progress' && !completedKeys.has(key) && isNewJoin) {
+      inProgressCount += 1;
+      const lastMs = Date.parse(a.lastActiveAt || a.startedAt);
+      if (Number.isFinite(lastMs) && nowMs - lastMs <= activeWindowMs) {
+        activeNowCount += 1;
+      }
+    }
+  }
+
+  return {
+    totalJoined: joinedKeys.size,
+    inProgressCount,
+    activeNowCount,
+    completedCount: uniqueResponses.length,
+  };
+}
+
 export function calculateSessionStats(
   questions: PublicQuestion[],
-  responses: QuizResponseDoc[],
+  rawResponses: QuizResponseDoc[],
   doubts: DoubtDoc[],
   minClusterSize: number = MIN_CLUSTER_SIZE_FOR_TEACHER
 ): SessionStats {
+  const responses = deduplicateResponses(rawResponses);
   const qCount = questions.length > 0 ? questions.length : 5;
   const participantCount = responses.length;
 

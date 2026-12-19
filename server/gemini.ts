@@ -24,10 +24,11 @@ import {
  * - TTL caching + in-flight deduplication keyed by SHA-256 of normalized inputs.
  * - Micro-batched bilingual doubt cleanup (raw doubts are never logged or persisted).
  * - Compact prompts + per-operation max_output_tokens limits.
- * - Model selection preserved: 'gemini-helium' with store: false, thinking_level: 'low'.
+ * - Model selection centralized: 'gemini-3.1-flash-lite' (15 RPM / 250k TPM / 500 RPD free tier)
+ *   with store: false and no silent fallback to another model.
  */
 
-const GEMINI_MODEL = 'gemini-helium';
+export const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
 
 const CACHE_TTL_MS = {
   quiz: 30 * 60 * 1000, // 30 minutes
@@ -72,26 +73,43 @@ async function callStructuredGemini<T>(params: {
   schema: Record<string, unknown>;
   validator: z.ZodType<T>;
   maxOutputTokens: number;
+  thinkingLevel?: 'minimal' | 'low' | 'medium';
 }): Promise<T> {
   const ai = getAiClient();
-  const interaction = await ai.interactions.create(
-    {
-      model: GEMINI_MODEL,
-      system_instruction: params.systemInstruction,
-      input: params.input,
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: params.schema,
+  let interaction;
+  try {
+    interaction = await ai.interactions.create(
+      {
+        model: GEMINI_MODEL,
+        system_instruction: params.systemInstruction,
+        input: params.input,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: params.schema,
+        },
+        generation_config: {
+          thinking_level: params.thinkingLevel ?? 'low',
+          max_output_tokens: params.maxOutputTokens,
+        },
       },
-      generation_config: {
-        thinking_level: 'low',
-        max_output_tokens: params.maxOutputTokens,
-      },
-    },
-    { maxRetries: 0 }
-  );
+      { maxRetries: 0 }
+    );
+  } catch (err) {
+    const status = (err as { status?: number; statusCode?: number })?.status
+      ?? (err as { status?: number; statusCode?: number })?.statusCode;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (status === 404 || msg.toLowerCase().includes('not_found')) {
+      throw new GeminiApiError({
+        message: `Configured model "${GEMINI_MODEL}" is unavailable for this API key or endpoint. No fallback model was used.`,
+        kind: 'model_unavailable',
+        statusCode: 404,
+        retryable: false,
+      });
+    }
+    throw err;
+  }
 
   const rawText = interaction.output_text?.trim();
   if (!rawText) {
@@ -149,7 +167,8 @@ export async function generateQuiz(input: {
     : 'Progress from easy to medium/hard.';
 
   const materialNote = material ? `\nNotes: ${material}` : '';
-  const maxOutputTokens = Math.min(4096, Math.max(900, count * 280 + 250));
+  // Measured ~755 total tokens (569 output + 108 thought) for 5 MCQs on gemini-3.1-flash-lite.
+  const maxOutputTokens = Math.min(3600, Math.max(700, count * 240 + 250));
 
   const { value, cacheHit, deduped } = await geminiManager.executeCached({
     operation: 'generateQuiz',
@@ -222,7 +241,7 @@ export async function cleanDoubtBatch(input: { topic: string; rawDoubts: string[
   const items = input.rawDoubts.map((d) => d.trim());
   if (items.length === 0) return [];
 
-  const maxOutputTokens = Math.min(2400, Math.max(320, items.length * 260));
+  const maxOutputTokens = Math.min(2200, Math.max(260, items.length * 220));
   const cacheKey = stableCacheKey('cleanDoubtBatch', {
     topic: normalizeText(input.topic),
     doubts: items.map(normalizeText),
@@ -236,6 +255,7 @@ export async function cleanDoubtBatch(input: { topic: string; rawDoubts: string[
     execute: async () => {
       const result = await callStructuredGemini({
         label: 'Doubt privacy cleanup',
+        thinkingLevel: 'minimal',
         systemInstruction: [
           'Privacy-first bilingual doubt cleaner for English, Telugu, and mixed Telugu-English.',
           'Return one result per input item preserving exact index (0..N-1):',
@@ -323,8 +343,12 @@ export async function cleanDoubtBatch(input: { topic: string; rawDoubts: string[
  */
 interface PendingDoubtEntry {
   rawDoubt: string;
-  resolve: (result: CleanedDoubtItem) => void;
-  reject: (err: unknown) => void;
+  normalizedRaw: string;
+  singleCacheKey: string;
+  waiters: {
+    resolve: (result: CleanedDoubtItem) => void;
+    reject: (err: unknown) => void;
+  }[];
 }
 
 const pendingDoubtBatches = new Map<string, {
@@ -355,54 +379,69 @@ function flushDoubtBatch(topicKey: string): void {
       entries.forEach((entry, idx) => {
         const cleaned = results[idx];
         if (cleaned) {
-          entry.resolve(cleaned);
+          geminiManager.setCached(entry.singleCacheKey, cleaned, CACHE_TTL_MS.doubt);
+          for (const w of entry.waiters) w.resolve(cleaned);
         } else {
-          entry.reject(new Error('Doubt cleanup returned incomplete batch result. Please retry.'));
+          const err = new Error('Doubt cleanup returned incomplete batch result. Please retry.');
+          for (const w of entry.waiters) w.reject(err);
         }
       });
     })
     .catch((err) => {
-      entries.forEach((entry) => entry.reject(err));
+      entries.forEach((entry) => {
+        for (const w of entry.waiters) w.reject(err);
+      });
     });
 }
 
 /**
  * Function 2: Clean, de-identify, translate (Telugu/English/mixed), and classify a student doubt.
- * Uses caching for identical normalized doubts and micro-batches concurrent submissions.
+ * Checks TTL cache outside the queue (avoiding re-entrant deadlock when maxConcurrency=1),
+ * deduplicates identical pending doubts, and micro-batches concurrent submissions into ONE Gemini call.
  */
 export async function cleanDoubt(input: { rawDoubt: string; topic: string }): Promise<CleanedDoubtItem> {
   const cleanedRaw = input.rawDoubt.trim();
   const topicKey = normalizeText(input.topic);
+  const normalizedRaw = normalizeText(cleanedRaw);
   const singleCacheKey = stableCacheKey('cleanDoubtSingle', {
     topic: topicKey,
-    raw: normalizeText(cleanedRaw),
+    raw: normalizedRaw,
   });
 
-  // Fast cache check for duplicate/retried identical doubt submissions
-  const { value } = await geminiManager.executeCached({
-    operation: 'cleanDoubt',
-    label: 'Doubt privacy cleanup',
-    cacheKey: singleCacheKey,
-    ttlMs: CACHE_TTL_MS.doubt,
-    execute: () =>
-      new Promise<CleanedDoubtItem>((resolve, reject) => {
-        const cfg = geminiManager.getConfig();
-        let bucket = pendingDoubtBatches.get(topicKey);
-        if (!bucket) {
-          bucket = { topic: input.topic, entries: [], timer: null };
-          pendingDoubtBatches.set(topicKey, bucket);
-        }
-        bucket.entries.push({ rawDoubt: cleanedRaw, resolve, reject });
+  // Fast cache check outside the concurrency queue (prevents re-entrant deadlock)
+  const cached = geminiManager.getCached<CleanedDoubtItem>(singleCacheKey, 'cleanDoubt');
+  if (cached.hit) {
+    return cached.value;
+  }
 
-        if (bucket.entries.length >= cfg.doubtBatchSize || cfg.doubtBatchWaitMs === 0) {
-          flushDoubtBatch(topicKey);
-        } else if (!bucket.timer) {
-          bucket.timer = setTimeout(() => flushDoubtBatch(topicKey), cfg.doubtBatchWaitMs);
-        }
-      }),
+  return new Promise<CleanedDoubtItem>((resolve, reject) => {
+    const cfg = geminiManager.getConfig();
+    let bucket = pendingDoubtBatches.get(topicKey);
+    if (!bucket) {
+      bucket = { topic: input.topic, entries: [], timer: null };
+      pendingDoubtBatches.set(topicKey, bucket);
+    }
+
+    // Deduplicate identical doubts already queued in this batch window
+    const existing = bucket.entries.find((e) => e.normalizedRaw === normalizedRaw);
+    if (existing) {
+      existing.waiters.push({ resolve, reject });
+      return;
+    }
+
+    bucket.entries.push({
+      rawDoubt: cleanedRaw,
+      normalizedRaw,
+      singleCacheKey,
+      waiters: [{ resolve, reject }],
+    });
+
+    if (bucket.entries.length >= cfg.doubtBatchSize || cfg.doubtBatchWaitMs === 0) {
+      flushDoubtBatch(topicKey);
+    } else if (!bucket.timer) {
+      bucket.timer = setTimeout(() => flushDoubtBatch(topicKey), cfg.doubtBatchWaitMs);
+    }
   });
-
-  return value;
 }
 
 /**
@@ -426,7 +465,7 @@ export async function groupDoubts(input: {
       .sort(),
   });
 
-  const maxOutputTokens = Math.min(2048, Math.max(600, normalizedDoubts.length * 100 + 300));
+  const maxOutputTokens = Math.min(2048, Math.max(550, normalizedDoubts.length * 95 + 250));
 
   const { value, cacheHit, deduped } = await geminiManager.executeCached({
     operation: 'groupDoubts',
@@ -547,7 +586,7 @@ export async function analyzeSession(input: {
           'Fields: twoMinuteBrief (2-4 sentences), topConfusingTopics (<=4), weakQuizConcepts (exact correctPercentage), overallClassUnderstanding (1-2 sentences), revisionPlan (3-4 steps totaling ~10-15 min), nextClassSuggestion.',
         ].join('\n'),
         input: JSON.stringify(payload),
-        maxOutputTokens: 1600,
+        maxOutputTokens: 1500,
         validator: aiReportResponseSchema,
         schema: {
           type: 'object',
@@ -643,7 +682,7 @@ export async function compareSessionResults(input: {
           'Explicitly mention n1 and n2 without claiming statistical proof. Return verdict (1 sentence) and summary (2-3 sentences: biggest gain, remaining gap, takeaway).',
         ].join('\n'),
         input: JSON.stringify(payload),
-        maxOutputTokens: 450,
+        maxOutputTokens: 420,
         validator: compareVerdictResponseSchema,
         schema: {
           type: 'object',

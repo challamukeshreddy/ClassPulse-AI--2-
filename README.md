@@ -9,7 +9,7 @@ ClassPulse AI is a real-time classroom feedback and **Learning Recovery Loop** w
 - **Frontend:** React 19, TypeScript, Tailwind CSS v4, React Router, Recharts, `qrcode.react`, Lucide React
 - **Backend:** Express (`server.ts`) mounting Vite middleware in development and serving the compiled SPA in production
 - **Database:** Firebase Cloud Firestore (real-time listeners + atomic upvote transactions + hardened `firestore.rules`)
-- **AI:** Server-side `@google/genai` SDK (`gemini-helium`) via the Interactions API with strict JSON Schema output (`response_format`) and Zod validation
+- **AI:** Server-side `@google/genai` SDK (`gemini-3.1-flash-lite`) via the Interactions API with strict JSON Schema output (`response_format`), request queueing, caching, and Zod validation
 
 ### Division of Responsibilities
 - **Application code calculates** total participants, average score, score distribution, question-wise accuracy, hardest question, doubt counts, upvote counts, and Privacy Guard cluster filtering.

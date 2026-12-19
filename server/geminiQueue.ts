@@ -16,6 +16,7 @@ export type GeminiErrorKind =
   | 'rate_limited'
   | 'quota_exhausted'
   | 'auth_error'
+  | 'model_unavailable'
   | 'timeout'
   | 'validation_error'
   | 'provider_error';
@@ -69,8 +70,10 @@ function readPositiveInt(envName: string, fallback: number, min: number, max: nu
 export function loadGeminiQueueConfig(): GeminiQueueConfig {
   return {
     maxConcurrency: readPositiveInt('GEMINI_MAX_CONCURRENCY', 1, 1, 4),
-    minIntervalMs: readPositiveInt('GEMINI_MIN_INTERVAL_MS', 1500, 0, 30_000),
-    maxRetries: readPositiveInt('GEMINI_MAX_RETRIES', 3, 1, 5),
+    // 15 RPM free tier = 1 request every 4,000 ms (first request dispatches immediately).
+    minIntervalMs: readPositiveInt('GEMINI_MIN_INTERVAL_MS', 4000, 0, 30_000),
+    // Maximum number of retries after the initial attempt (3 retries = 4 total attempts).
+    maxRetries: readPositiveInt('GEMINI_MAX_RETRIES', 3, 0, 5),
     retryBaseMs: readPositiveInt('GEMINI_RETRY_BASE_MS', 2000, 100, 30_000),
     retryMaxMs: readPositiveInt('GEMINI_RETRY_MAX_MS', 16_000, 500, 60_000),
     requestTimeoutMs: readPositiveInt('GEMINI_REQUEST_TIMEOUT_MS', 35_000, 1000, 90_000),
@@ -193,6 +196,22 @@ export function classifyGeminiError(error: unknown, label: string): GeminiApiErr
       statusCode: 429,
       retryable: true,
       retryAfterSeconds,
+    });
+  }
+
+  // Model unavailable / 404 (fail fast, never silently switch models)
+  if (
+    status === 404 ||
+    lower.includes('not_found') ||
+    (lower.includes('model') && lower.includes('not found')) ||
+    lower.includes('model is not available') ||
+    lower.includes('unsupported model')
+  ) {
+    return new GeminiApiError({
+      message: `${label} failed because the configured Gemini model is unavailable for this API key or endpoint.`,
+      kind: 'model_unavailable',
+      statusCode: 404,
+      retryable: false,
     });
   }
 
@@ -430,7 +449,8 @@ export class GeminiRequestManager {
     const startMs = this.nowFn();
     let lastError: GeminiApiError | null = null;
 
-    for (let attempt = 1; attempt <= this.config.maxRetries; attempt += 1) {
+    const maxAttempts = this.config.maxRetries + 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       this.checkDailyQuotaBreaker();
       this.totals.requests += 1;
       opStats.requests += 1;
@@ -484,7 +504,7 @@ export class GeminiRequestManager {
           throw classified;
         }
 
-        const shouldRetry = classified.retryable && attempt < this.config.maxRetries;
+        const shouldRetry = classified.retryable && attempt < maxAttempts;
         if (!shouldRetry) {
           const durationMs = this.nowFn() - startMs;
           this.totals.failed += 1;
@@ -588,6 +608,32 @@ export class GeminiRequestManager {
         this.inFlight.delete(params.cacheKey);
       }
     }
+  }
+
+  getCached<T>(cacheKey: string, operation?: string): { hit: true; value: T } | { hit: false } {
+    const now = this.nowFn();
+    const cached = this.cache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      this.totals.cacheHits += 1;
+      if (operation) {
+        this.getOpStats(operation).cacheHits += 1;
+        this.logEvent({ op: operation, status: 'ok', cache: 'hit', durationMs: 0 });
+      }
+      return { hit: true, value: cached.value as T };
+    }
+    if (cached) {
+      this.cache.delete(cacheKey);
+    }
+    return { hit: false };
+  }
+
+  setCached<T>(cacheKey: string, value: T, ttlMs: number): void {
+    const now = this.nowFn();
+    this.pruneCache(now);
+    this.cache.set(cacheKey, {
+      value,
+      expiresAt: now + ttlMs,
+    });
   }
 
   getMetrics(): GeminiMetricsSnapshot {

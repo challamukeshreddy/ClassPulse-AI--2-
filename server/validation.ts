@@ -217,18 +217,37 @@ export const compareVerdictResponseSchema = z.object({
   summary: z.string().trim().min(5).max(1000),
 });
 
+export const startAttemptRequestSchema = z.object({
+  sessionId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  attemptToken: z.string().trim().regex(/^[a-f0-9]{64}$/),
+  isDemoRetake: z.boolean().optional().default(false),
+});
+
 export const checkAnswerRequestSchema = z.object({
-  encryptedAnswerKey: z.string().min(16).max(24000),
-  sessionId: z.string().min(1).max(128).optional(),
+  encryptedAnswerKey: z.string().min(16).max(24000).optional(),
+  sessionId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/).optional(),
   questionId: z.string().min(1).max(64).optional(),
   questionIndex: z.number().int().min(0).max(9),
   selectedIndex: z.number().int().min(0).max(3),
+  attemptToken: z.string().trim().regex(/^[a-f0-9]{64}$/).optional(),
+  isDemoRetake: z.boolean().optional().default(false),
+}).refine((val) => Boolean(val.sessionId || val.encryptedAnswerKey), {
+  message: 'Either sessionId or encryptedAnswerKey is required.',
 });
 
 export const gradeQuizRequestSchema = z.object({
-  encryptedAnswerKey: z.string().min(16).max(24000),
-  sessionId: z.string().min(1).max(128).optional(),
+  encryptedAnswerKey: z.string().min(16).max(24000).optional(),
+  sessionId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/).optional(),
   answers: z.array(z.number().int().min(0).max(3)).min(1).max(10),
+  confidenceRatings: z
+    .array(z.enum(['not_confident', 'somewhat_confident', 'very_confident', 'skipped']))
+    .min(1)
+    .max(10)
+    .optional(),
+  attemptToken: z.string().trim().regex(/^[a-f0-9]{64}$/).optional(),
+  isDemoRetake: z.boolean().optional().default(false),
+}).refine((val) => Boolean(val.sessionId || val.encryptedAnswerKey), {
+  message: 'Either sessionId or encryptedAnswerKey is required.',
 });
 
 export const revealKeysRequestSchema = z.object({

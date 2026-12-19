@@ -7,10 +7,17 @@ interface QrProjectionModalProps {
   session: SessionDoc;
   joinUrl: string;
   joinCode?: string | null;
+  isPreviewUrl?: boolean;
   onClose: () => void;
 }
 
-export function QrProjectionModal({ session, joinUrl, joinCode, onClose }: QrProjectionModalProps) {
+export function QrProjectionModal({
+  session,
+  joinUrl,
+  joinCode,
+  isPreviewUrl = false,
+  onClose,
+}: QrProjectionModalProps) {
   const [copied, setCopied] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -100,9 +107,15 @@ export function QrProjectionModal({ session, joinUrl, joinCode, onClose }: QrPro
           Scan with your phone camera or enter the code on the home page — no login required.
         </p>
 
-        <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-mono text-xs text-slate-700 break-all mb-5">
+        <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 font-mono text-xs text-slate-700 break-all mb-4">
           {joinUrl}
         </div>
+
+        {isPreviewUrl && (
+          <p className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5 text-xs text-amber-900 mb-5">
+            This is a preview/local URL that other phones may not reach. Publish the app and open the teacher dashboard from your public URL before projecting this QR code.
+          </p>
+        )}
 
         <div className="flex flex-wrap items-center justify-center gap-3">
           <button
