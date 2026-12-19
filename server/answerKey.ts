@@ -1,11 +1,26 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
 /**
  * Encrypts quiz answer keys (correctAnswerIndex & explanation) using AES-256-GCM
  * so sessions documents in Firestore never expose correct answers to students
  * prior to submission.
+ *
+ * Key priority for encrypting new sessions:
+ * 1. ANSWER_KEY_SECRET (when configured, >= 8 chars — recommended for production).
+ * 2. Stable workspace key derived from firebase-applet-config.json (projectId +
+ *    firestoreDatabaseId) so dev preview and published Cloud Run stay in sync
+ *    even when TEACHER_PASSCODE, SESSION_SECRET, or GEMINI_API_KEY differ or rotate.
+ *
+ * Decryption tries the primary key plus all legacy runtime-seed candidates so
+ * previously created Firestore sessions continue verifying cleanly.
  */
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 export const answerKeyEntrySchema = z.object({
   id: z.string().min(1).max(64),
@@ -17,30 +32,104 @@ export type ServerAnswerKeyEntry = z.infer<typeof answerKeyEntrySchema>;
 
 const answerKeyListSchema = z.array(answerKeyEntrySchema).min(1).max(10);
 
+// Read-only legacy compatibility key derived from the documented demo gate
+// passcode so pre-existing v1 sessions encrypted when TEACHER_PASSCODE matched
+// the demo gate continue decrypting in environments where TEACHER_PASSCODE is unset.
+// Never used to encrypt new sessions.
+const LEGACY_V1_DEMO_KEY_HEX = '95ce4ab1a8571ce541204449877b43ca3f9cd00a5c94ba1c96612dac936ae17f';
+
+let cachedWorkspaceSeed: string | null = null;
 let ephemeralFallbackKey: Buffer | null = null;
+
+function getWorkspaceSeed(): string {
+  if (cachedWorkspaceSeed !== null) return cachedWorkspaceSeed;
+  try {
+    const cfgPath = path.resolve(__dirname, '..', 'firebase-applet-config.json');
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+      appId?: string;
+    };
+    const parts = [raw.projectId, raw.firestoreDatabaseId, raw.appId]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.trim());
+    cachedWorkspaceSeed = parts.length > 0 ? parts.join(':') : '';
+  } catch {
+    cachedWorkspaceSeed = '';
+  }
+  return cachedWorkspaceSeed;
+}
+
+function deriveLegacyV1Key(seed: string): Buffer {
+  return crypto
+    .createHmac('sha256', seed)
+    .update('classpulse-aes256-answer-key-v1')
+    .digest();
+}
+
+function deriveWorkspaceKey(): Buffer | null {
+  const seed = getWorkspaceSeed();
+  if (!seed) return null;
+  return crypto
+    .createHmac('sha256', seed)
+    .update('classpulse-aes256-workspace-v2')
+    .digest();
+}
 
 function getEncryptionKey(): Buffer {
   const explicit = process.env.ANSWER_KEY_SECRET?.trim();
   if (explicit && explicit.length >= 8) {
     return crypto.createHash('sha256').update(`classpulse-key:${explicit}`).digest();
   }
-  // Derive a domain-separated key from an available runtime secret so encrypted
-  // answer keys remain decryptable across server restarts inside AI Studio.
-  const runtimeSeed =
-    process.env.SESSION_SECRET?.trim() ||
-    process.env.TEACHER_PASSCODE?.trim() ||
-    process.env.GEMINI_API_KEY?.trim() ||
-    '';
-  if (runtimeSeed.length > 0) {
-    return crypto
-      .createHmac('sha256', runtimeSeed)
-      .update('classpulse-aes256-answer-key-v1')
-      .digest();
+  const workspaceKey = deriveWorkspaceKey();
+  if (workspaceKey) {
+    return workspaceKey;
   }
   if (!ephemeralFallbackKey) {
     ephemeralFallbackKey = crypto.randomBytes(32);
   }
   return ephemeralFallbackKey;
+}
+
+function getDecryptionKeyCandidates(): Buffer[] {
+  const candidates: Buffer[] = [];
+  const seen = new Set<string>();
+  const add = (key: Buffer | null | undefined) => {
+    if (!key || key.length !== 32) return;
+    const hex = key.toString('hex');
+    if (seen.has(hex)) return;
+    seen.add(hex);
+    candidates.push(key);
+  };
+
+  // 1. Explicit configured secret (highest priority)
+  const explicit = process.env.ANSWER_KEY_SECRET?.trim();
+  if (explicit && explicit.length >= 8) {
+    add(crypto.createHash('sha256').update(`classpulse-key:${explicit}`).digest());
+  }
+
+  // 2. Stable workspace key (default cross-environment key)
+  add(deriveWorkspaceKey());
+
+  // 3. Legacy v1 runtime-seed candidates (order matches prior waterfall)
+  for (const raw of [
+    process.env.SESSION_SECRET,
+    process.env.TEACHER_PASSCODE,
+    process.env.GEMINI_API_KEY,
+  ]) {
+    const trimmed = raw?.trim();
+    if (trimmed && trimmed.length > 0) {
+      add(deriveLegacyV1Key(trimmed));
+    }
+  }
+
+  // 4. Read-only legacy compatibility key for pre-existing demo-gate v1 sessions
+  add(Buffer.from(LEGACY_V1_DEMO_KEY_HEX, 'hex'));
+
+  // 5. Ephemeral fallback (only relevant if firebase-applet-config.json is missing)
+  add(ephemeralFallbackKey);
+
+  return candidates;
 }
 
 export function encryptAnswerKey(entries: ServerAnswerKeyEntry[]): string {
@@ -67,14 +156,32 @@ export function decryptAnswerKey(envelope: string): ServerAnswerKeyEntry[] {
     throw new Error('Incomplete encrypted answer key.');
   }
 
-  const key = getEncryptionKey();
   const iv = Buffer.from(ivB64, 'base64url');
   const authTag = Buffer.from(tagB64, 'base64url');
   const ciphertext = Buffer.from(dataB64, 'base64url');
 
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(authTag);
-  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-  const parsed = JSON.parse(decrypted);
-  return answerKeyListSchema.parse(parsed);
+  if (iv.length !== 12 || authTag.length !== 16 || ciphertext.length === 0) {
+    throw new Error('Invalid encrypted answer key byte lengths.');
+  }
+
+  const candidates = getDecryptionKeyCandidates();
+  let lastError: unknown = null;
+
+  for (const key of candidates) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(authTag);
+      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+      const parsed = JSON.parse(decrypted);
+      return answerKeyListSchema.parse(parsed);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw new Error(
+    lastError instanceof Error
+      ? `Unable to decrypt answer key (${lastError.message}).`
+      : 'Unable to decrypt answer key with any configured key.'
+  );
 }

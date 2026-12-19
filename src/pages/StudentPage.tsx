@@ -107,16 +107,20 @@ export function StudentPage() {
     setLoadingSession(true);
     setSessionError(null);
 
-    if (!sessionId) {
-      setSessionError('Missing session ID.');
+    if (!sessionId || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)) {
+      setSessionError('This session link looks invalid. Double-check the QR code or ask your teacher for a new link.');
+      setSession(null);
       setLoadingSession(false);
       return;
     }
 
+    setStep('welcome');
+    setCurrentIdx(0);
+    setFeedbackMap({});
+    setFinalScore(null);
+    setSession(null);
+    setAlreadySubmitted(hasSubmittedQuizLocally(sessionId));
     setVotedIds(getLocalVotedDoubtIds(sessionId));
-    if (hasSubmittedQuizLocally(sessionId)) {
-      setAlreadySubmitted(true);
-    }
 
     getSessionById(sessionId)
       .then((found) => {
@@ -463,7 +467,9 @@ export function StudentPage() {
             ) : session.status === 'completed' ? (
               <div className="space-y-3">
                 <p className="text-sm text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">
-                  This quiz session has ended, but you can still view or upvote doubts.
+                  {portalOpen
+                    ? 'This quiz session has ended, but you can still ask or upvote anonymous doubts.'
+                    : 'This quiz session has ended and doubt submission is closed. Previous doubts remain visible below.'}
                 </p>
                 <button
                   type="button"

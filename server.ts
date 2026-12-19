@@ -107,7 +107,8 @@ async function startServer() {
     try {
       const keys = decryptAnswerKey(parsed.data.encryptedAnswerKey);
       res.json({ keys });
-    } catch {
+    } catch (err) {
+      console.warn('[answerKey] reveal-keys failed:', err instanceof Error ? err.message : 'unknown error');
       res.status(400).json({ error: 'Could not decrypt quiz answer key.' });
     }
   });
@@ -132,7 +133,8 @@ async function startServer() {
         correctAnswerIndex: entry.correctAnswerIndex,
         explanation: entry.explanation,
       });
-    } catch {
+    } catch (err) {
+      console.warn('[answerKey] check-answer failed:', err instanceof Error ? err.message : 'unknown error');
       res.status(400).json({ error: 'Unable to verify answer against session key.' });
     }
   });
@@ -162,7 +164,8 @@ async function startServer() {
           explanation: k.explanation,
         })),
       });
-    } catch {
+    } catch (err) {
+      console.warn('[answerKey] grade failed:', err instanceof Error ? err.message : 'unknown error');
       res.status(400).json({ error: 'Unable to grade quiz responses.' });
     }
   });
@@ -304,7 +307,17 @@ async function startServer() {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
-      app.get('/{*splat}', (_req, res) => {
+      // Express 4 does not support '/{*splat}' (Express 5 syntax); use method-checked
+      // fallback middleware so SPA deep links like /s/:sessionId work in production.
+      app.use((req, res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          next();
+          return;
+        }
+        if (req.path === '/api' || req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
+          next();
+          return;
+        }
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
